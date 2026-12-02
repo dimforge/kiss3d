@@ -200,16 +200,64 @@ async fn open_cloud() -> Option<Result<(String, GaussianSplatCloud), String>> {
     #[cfg(target_arch = "wasm32")]
     let bytes = file.read().await;
     Some(
-        load_gaussian_splats(&bytes, PlySplatOptions::default())
-            .map_err(|error| error.to_string())
-            .and_then(|cloud| {
-                if cloud.is_empty() {
-                    Err("The PLY file contains no splats.".into())
-                } else {
-                    Ok((file.file_name(), cloud))
-                }
-            }),
+        load_gaussian_splats(
+            &bytes,
+            PlySplatOptions {
+                // Allow larger research scenes such as the 6.1M-splat Bicycle.
+                max_splats: 10_000_000,
+                ..PlySplatOptions::default()
+            },
+        )
+        .map_err(|error| error.to_string())
+        .and_then(|cloud| {
+            if cloud.is_empty() {
+                Err("The PLY file contains no splats.".into())
+            } else {
+                Ok((file.file_name(), cloud))
+            }
+        }),
     )
+}
+
+// Average frame periods, rather than averaging their reciprocal FPS values.
+// This measures interactive frame cadence, including UI and presentation pacing.
+#[cfg(feature = "egui")]
+#[derive(Default)]
+struct FrameRate {
+    seconds: f64,
+    frames: u32,
+    average_seconds: Option<f64>,
+    skip_next: bool,
+}
+
+#[cfg(feature = "egui")]
+impl FrameRate {
+    fn record(&mut self, period: std::time::Duration) {
+        if self.skip_next {
+            self.skip_next = false;
+            return;
+        }
+        let seconds = period.as_secs_f64();
+        if seconds == 0.0 {
+            return;
+        }
+        self.seconds += seconds;
+        self.frames += 1;
+        if self.seconds >= 0.5 {
+            self.average_seconds = Some(self.seconds / self.frames as f64);
+            self.seconds = 0.0;
+            self.frames = 0;
+        }
+    }
+
+    fn reset(&mut self) {
+        // The next render-to-render period can include file selection/loading
+        // or a backend change. Start a fresh window after that transition.
+        *self = Self {
+            skip_next: true,
+            ..Default::default()
+        };
+    }
 }
 
 #[kiss3d::main]
@@ -257,6 +305,8 @@ async fn main() {
     #[cfg(feature = "egui")]
     let mut gpu = true;
     #[cfg(feature = "egui")]
+    let mut frame_rate = FrameRate::default();
+    #[cfg(feature = "egui")]
     let mut name = String::from("Built-in ceramic and halo");
     #[cfg(feature = "egui")]
     let mut error: Option<String> = None;
@@ -274,6 +324,10 @@ async fn main() {
     loop {
         #[cfg(feature = "egui")]
         {
+            let has_frame = window.render_timings().is_some();
+            if let Some(timings) = window.render_timings() {
+                frame_rate.record(timings.frame_wall);
+            }
             let mut open = false;
             let mut builtin = false;
             let mut fit = false;
@@ -316,9 +370,11 @@ async fn main() {
                         }
                         if ui
                             .checkbox(&mut gpu, "GPU preparation and sorting")
+                            .on_hover_text("Recommended for large scenes and moving cameras. Turn off to compare the CPU reference path; unchanged CPU views reuse cached preparation. Unsupported devices fall back automatically.")
                             .changed()
                         {
                             lab.splats.set_gpu_preparation_enabled(gpu);
+                            frame_rate.reset();
                         }
                         let count: usize = lab
                             .splats
@@ -328,10 +384,36 @@ async fn main() {
                             .map(|instance| instance.cloud.len())
                             .sum();
                         ui.label(format!("{count} splats"));
+                        ui.separator();
+                        if let Some(seconds) = frame_rate.average_seconds {
+                            ui.label(egui::RichText::new(format!(
+                                "{:.1} FPS · {:.2} ms/frame", 1.0 / seconds, seconds * 1000.0,
+                            )).strong()).on_hover_text(
+                                "Frame cadence averaged over about 0.5 seconds, including UI and presentation pacing. This is not isolated GPU execution time.",
+                            );
+                        } else {
+                            ui.label("FPS / frame time: measuring…");
+                        }
+                        if has_frame {
+                            let stats = lab.splats.stats();
+                            let backend = if stats.gpu_preparation {
+                                "GPU compute"
+                            } else if gpu {
+                                "CPU fallback"
+                            } else {
+                                "CPU reference"
+                            };
+                            ui.small(format!("Last frame: {backend}{}",
+                                if stats.cache_hit { " (cached view)" } else { "" }));
+                            ui.small(format!("CPU prepare: {:.3} ms · upload setup: {:.3} ms",
+                                stats.prepare_ms, stats.upload_ms))
+                                .on_hover_text("Host-side preparation/command encoding and upload setup, not GPU compute or transfer duration.");
+                        }
                         ui.small("Drag to orbit · right-drag to pan · scroll to zoom");
                     });
             });
             if builtin {
+                frame_rate.reset();
                 lab = self::lab();
                 lab.splats.set_gpu_preparation_enabled(gpu);
                 camera = self::camera();
@@ -364,6 +446,7 @@ async fn main() {
                     Some(Err(message)) => error = Some(message),
                     None => {} // Cancellation preserves the current scene.
                 }
+                frame_rate.reset();
             }
             if fit && imported {
                 camera = fit_camera(
