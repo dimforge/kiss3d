@@ -7,6 +7,20 @@ use crate::resource::RenderContext;
 /// geometry or effects during the render pipeline. Custom renderers are invoked
 /// during each rendering pass.
 pub trait Renderer3d {
+    /// Records compute work before this renderer's render pass is opened.
+    ///
+    /// Called immediately before `render`, with the same camera and context.
+    /// Use the supplied encoder so preparation and drawing remain ordered across
+    /// multiple cameras. Existing renderers need not implement this hook.
+    fn prepare(
+        &mut self,
+        _pass: usize,
+        _camera: &mut dyn Camera3d,
+        _encoder: &mut wgpu::CommandEncoder,
+        _context: &RenderContext,
+    ) {
+    }
+
     /// Performs a custom rendering pass.
     ///
     /// This method is called during each rendering pass, after the main scene

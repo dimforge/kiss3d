@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>kiss3d · Gaussian scenes</title>
+<style>
+  body { margin:0; background:#080d15; color:#d8e4eb; font:16px/1.6 system-ui,sans-serif }
+  #status { position:absolute; inset:0; display:grid; place-content:center; padding:32px }
+  #status[hidden] { display:none }
+  .eyebrow { color:#60ded2; letter-spacing:.18em; font-size:12px }
+  h1 { font-size:clamp(30px,5vw,52px); line-height:1.15; font-weight:500; margin:12px 0 24px }
+  p { max-width:580px; color:#91a7b6 }
+  a { color:#60ded2; text-decoration:none; margin-right:20px }
+  canvas { display:block }
+</style>
+<div id="status">
+  <div class="eyebrow">KISS3D / WEBGPU</div>
+  <h1>Gaussian scenes</h1>
+  <p id="message">Loading the complete scan. Flowers contains 563,000 Gaussians (140 MB);
+    the fountain contains 3 million (744 MB). Initial decoding may take a moment.</p>
+  <div><a href="?scene=flowers">Flowers</a><a href="?scene=fountain">Fountain</a><a href="?">Procedural lab</a></div>
+  <p>Scans: Jean-Eudes Marvie and Christian Rochner / 3ds-scan.
+    <a href="https://github.com/nvpro-samples/vk_gaussian_splatting/blob/main/docs/datasets.md">Source catalog</a></p>
+</div>
+<script type="module">
+  const status = document.querySelector('#status');
+  const message = document.querySelector('#message');
+  const failure = error => { status.hidden = false; message.textContent = String(error); };
+  new MutationObserver(() => {
+    if (document.querySelector('canvas')) status.hidden = true;
+  }).observe(document.body, {childList:true});
+  window.addEventListener('error', event => failure(event.message));
+  window.addEventListener('unhandledrejection', event => failure(event.reason));
+  if (!navigator.gpu) failure('This demo needs a browser with WebGPU enabled, served over HTTPS or localhost.');
+  else import('./gaussian_splats.js').then(({default:init}) => init()).catch(failure);
+</script>
+</html>

@@ -52,6 +52,8 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - name: build kiss3d
         run: cargo build --verbose --target wasm32-unknown-unknown;
+      - name: Check browser Gaussian splat example
+        run: cargo check --target wasm32-unknown-unknown --example gaussian_splats --features egui
   # Android and iOS have no runner that can execute the result, so CI compiles and
   # links the on-device examples (examples/android, examples/ios). Those are
   # separate workspaces, hence the --manifest-path. Linking, not just checking,

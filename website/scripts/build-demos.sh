@@ -86,6 +86,8 @@ EXAMPLES=(
   raytracing_bsdf
   raytracing_denoise
   raytracing_transparency
+  # Gaussian appearance
+  gaussian_splats
   # Loading & animation
   gltf
   # UI & tools

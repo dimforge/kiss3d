@@ -41,6 +41,9 @@ with as little friction as possible.
 * Change an object's transform.
 * Create basic post-processing effects.
 
+See [Gaussian splat rendering](docs/gaussian-splats.md) for portable GPU preparation,
+sorting, PLY imports, a procedural example and full-size scene demos.
+
 As an example, creating a scene with a red, rotating cube with a light attached
 to the camera is as simple as:
 

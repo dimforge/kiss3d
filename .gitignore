@@ -41,3 +41,6 @@ screenshot.png
 /offscreen.png
 /aov_*.png
 /raytraced_*.png
+
+# Local documentation
+/docs/
