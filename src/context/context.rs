@@ -89,6 +89,7 @@ impl Context {
     /// After calling this, `is_initialized()` will return `false` and
     /// `get()` will panic until `init()` is called again.
     pub fn reset() {
+        crate::builtin::deform::reset_globals();
         CONTEXT_SINGLETON.with(|cell| {
             // Explicitly destroy the device before dropping the context.
             // This ensures WebGPU resources are released immediately rather than
