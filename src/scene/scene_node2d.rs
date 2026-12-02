@@ -1145,7 +1145,7 @@ impl SceneNode2d {
             lo = lo.min(*v);
             hi = hi.max(*v);
         }
-        let extent = (hi - lo).max(Vec2::splat(f32::EPSILON));
+        let extent = (hi - lo).max(Vec2::splat(core::primitive::f32::EPSILON));
         let span = max - min;
 
         self.modify_uvs(&mut |uvs| {

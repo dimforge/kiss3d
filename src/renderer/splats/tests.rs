@@ -993,7 +993,6 @@ mod gpu {
             for instance in &mut renderer.scene.instances {
                 instance.visible = true;
             }
-
         });
     }
 }
