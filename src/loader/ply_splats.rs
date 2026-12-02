@@ -595,8 +595,8 @@ mod covariance_rounding_tests {
         }
     }
 
-    /// Opt-in full-asset acceptance check. First run
-    /// `python3 examples/download_splat_scenes.py`, then run this ignored test.
+    /// Opt-in full-asset acceptance check. Place the attributed reference PLYs
+    /// at `$KISS3D_SPLAT_SCENE_DIR/{flowers,fountain}/scene.ply` before running.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     #[ignore = "requires the separately downloaded, attributed Gaussian scenes"]

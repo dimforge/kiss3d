@@ -34,8 +34,7 @@ name = "kiss3d"
 path = "src/lib.rs"
 
 [features]
-# `rfd` powers the inspector's native "Open…" image dialogs (unused on wasm, which
-# falls back to a path text field).
+# `rfd` powers desktop image dialogs and the Gaussian example's desktop/web file picker.
 egui = ["dep:egui", "dep:egui-wgpu", "dep:rfd"]
 recording = ["dep:ffmpeg-the-third"]
 serde = ["dep:serde", "glamx/serde", "bitflags/serde", "rgb/serde"]
@@ -71,7 +70,7 @@ pollster = "1"
 # rfd has desktop and wasm backends only; on iOS/Android its dialog traits have
 # no implementation and the crate does not compile. The inspector falls back to
 # its path text field there, same as on wasm.
-[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))'.dependencies]
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 rfd = { version = "0.17", optional = true }
 
 # android-activity (under winit) requires the app to pick exactly one glue

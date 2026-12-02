@@ -1,20 +1,17 @@
-//! Anisotropic Gaussian splats, on native and WebGPU.
+//! Gaussian splats with a built-in scene and an optional PLY file picker.
 //!
 //! cargo run --release --example gaussian_splats --features egui
 //! cargo run --release --example gaussian_splats -- --snapshot /tmp/splats.png
-//! python3 examples/download_splat_scenes.py flowers fountain
-//! cargo run --release --example gaussian_splats --features egui -- --scene flowers
-//! WebGPU: ?ply=/path/to/scene.ply (same-origin or CORS).
 //!
-//! The procedural ceramic globe uses the in-memory 3DGS PLY loader. Its halo
-//! demonstrates a second anisotropic cloud and globally sorted instances.
+//! Open a standard 3DGS or xyz/RGB PLY with the egui panel. File selection works
+//! on desktop and WebGPU browsers; files are read locally, without uploading.
 
 use kiss3d::loader::ply_splats::{load_gaussian_splats, PlySplatOptions};
+use kiss3d::post_processing::Tonemap;
 use kiss3d::prelude::*;
+use kiss3d::window::NumSamples;
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
-#[path = "support/gaussian_scene_viewer.rs"]
-mod scene_viewer;
 
 fn ceramic_ply() -> Vec<u8> {
     use std::fmt::Write;
@@ -140,32 +137,83 @@ fn camera() -> OrbitCamera3d {
     OrbitCamera3d::new(Vec3::new(4.2, 3.1, 6.1), Vec3::new(0.0, 1.1, 0.0))
 }
 
-fn configure(window: &mut Window) {
+fn configure(window: &mut Window, imported: bool) {
+    window.set_samples(NumSamples::One);
+    window.set_tonemap(if imported {
+        Tonemap::None
+    } else {
+        Tonemap::default()
+    });
+    window.set_exposure(1.0);
+    window.set_shadows_enabled(!imported);
     window.set_background_color(Color::new(0.025, 0.035, 0.055, 1.0));
     window.set_ambient(0.25);
 }
 
-#[kiss3d::main]
-async fn main() {
-    match scene_viewer::run_if_requested().await {
-        Ok(true) => return,
-        Ok(false) => {}
-        Err(error) => {
-            eprintln!("Gaussian scene: {error}");
-            #[cfg(target_arch = "wasm32")]
-            {
-                if let Some(document) = web_sys::window().and_then(|window| window.document()) {
-                    if let Some(message) = document.get_element_by_id("message") {
-                        message.set_text_content(Some(&format!("Gaussian scene: {error}")));
-                    }
-                }
-                web_sys::console::error_1(&error.into());
-                return;
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            std::process::exit(1);
+// Ignore sparse outliers only when framing the view, never when rendering.
+#[cfg(feature = "egui")]
+fn fit_camera(cloud: &GaussianSplatCloud, up: Vec3, aspect: f32) -> OrbitCamera3d {
+    let mut axes = [Vec::new(), Vec::new(), Vec::new()];
+    let stride = (cloud.len() / 30_000).max(1);
+    for splat in cloud.splats().iter().step_by(stride) {
+        for (axis, coordinate) in axes.iter_mut().zip(splat.mean().to_array()) {
+            axis.push(coordinate);
         }
     }
+    let mut low = Vec3::ZERO;
+    let mut high = Vec3::ZERO;
+    for (i, values) in axes.iter_mut().enumerate() {
+        values.sort_unstable_by(f32::total_cmp);
+        low[i] = values[values.len() / 50];
+        high[i] = values[(values.len() - 1) * 49 / 50];
+    }
+    let center = low * 0.5 + high * 0.5;
+    let radius = ((high - low).length() * 0.5).max(0.01);
+    let fov = 45.0_f32.to_radians();
+    let half_fov = (fov * 0.5).min(((fov * 0.5).tan() * aspect).atan());
+    let distance = radius / half_fov.sin();
+    let forward = if up.z.abs() < 0.9 { Vec3::Z } else { -Vec3::Y };
+    let eye = center + (forward + up.cross(forward) * 0.35 + up * 0.2).normalize() * distance;
+    let mut camera = OrbitCamera3d::new_with_frustum(
+        fov,
+        (radius * 0.0005).max(0.0001),
+        (distance + radius) * 500.0,
+        eye,
+        center,
+    );
+    camera.set_up_axis(up);
+    camera
+}
+
+#[cfg(all(feature = "egui", not(any(target_os = "ios", target_os = "android"))))]
+async fn open_cloud() -> Option<Result<(String, GaussianSplatCloud), String>> {
+    let file = rfd::AsyncFileDialog::new()
+        .set_title("Open Gaussian splats")
+        .add_filter("Gaussian splats (PLY)", &["ply"])
+        .pick_file()
+        .await?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = match std::fs::read(file.path()) {
+        Ok(bytes) => bytes,
+        Err(error) => return Some(Err(error.to_string())),
+    };
+    #[cfg(target_arch = "wasm32")]
+    let bytes = file.read().await;
+    Some(
+        load_gaussian_splats(&bytes, PlySplatOptions::default())
+            .map_err(|error| error.to_string())
+            .and_then(|cloud| {
+                if cloud.is_empty() {
+                    Err("The PLY file contains no splats.".into())
+                } else {
+                    Ok((file.file_name(), cloud))
+                }
+            }),
+    )
+}
+
+#[kiss3d::main]
+async fn main() {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let args: Vec<_> = std::env::args().collect();
@@ -175,7 +223,7 @@ async fn main() {
                 .map(String::as_str)
                 .unwrap_or("gaussian_splats.png");
             let mut surface = OffscreenSurface::new(1280, 800).await;
-            configure(surface.window_mut());
+            configure(surface.window_mut(), false);
             let mut lab = lab();
             surface
                 .window_mut()
@@ -195,8 +243,8 @@ async fn main() {
             return;
         }
     }
-    let mut window = Window::new_with_size("Gaussian fields", 1280, 800).await;
-    configure(&mut window);
+    let mut window = Window::new_with_size("Gaussian splats", 1280, 800).await;
+    configure(&mut window, false);
     let mut lab = lab();
     let mut camera = camera();
     let mut time = 0.4;
@@ -204,44 +252,133 @@ async fn main() {
     let mut paused = false;
     #[allow(unused_mut)]
     let mut stretch = 1.25;
+    #[allow(unused_mut)]
+    let mut imported = false;
     #[cfg(feature = "egui")]
     let mut gpu = true;
+    #[cfg(feature = "egui")]
+    let mut name = String::from("Built-in ceramic and halo");
+    #[cfg(feature = "egui")]
+    let mut error: Option<String> = None;
+    #[cfg(feature = "egui")]
+    let mut up = 0;
+    #[cfg(feature = "egui")]
+    let axes = [
+        ("+Y", Vec3::Y),
+        ("-Y", -Vec3::Y),
+        ("+Z", Vec3::Z),
+        ("-Z", -Vec3::Z),
+        ("+X", Vec3::X),
+        ("-X", -Vec3::X),
+    ];
     loop {
         #[cfg(feature = "egui")]
-        window.draw_ui(|ctx| {
-            ctx.set_visuals(egui::Visuals::dark());
-            egui::Window::new("GAUSSIAN FIELDS")
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
-                .default_width(310.0)
-                .show(ctx, |ui| {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(96, 222, 210),
-                        "Anisotropic ceramic + particle halo",
-                    );
-                    ui.label("In-memory 3DGS PLY · spherical harmonics");
-                    ui.checkbox(&mut paused, "Pause animation");
-                    ui.add(egui::Slider::new(&mut stretch, 0.7..=1.6).text("Covariance stretch"));
-                    if ui
-                        .checkbox(&mut gpu, "GPU preparation and sorting")
-                        .changed()
-                    {
+        {
+            let mut open = false;
+            let mut builtin = false;
+            let mut fit = false;
+            window.draw_ui(|ctx| {
+                ctx.set_visuals(egui::Visuals::dark());
+                egui::Window::new("GAUSSIAN SPLATS")
+                    .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0))
+                    .default_width(310.0)
+                    .show(ctx, |ui| {
+                        ui.colored_label(egui::Color32::from_rgb(96, 222, 210), &name);
+                        ui.horizontal(|ui| {
+                            open = ui
+                                .add_enabled(
+                                    !cfg!(any(target_os = "ios", target_os = "android")),
+                                    egui::Button::new("Open PLY…"),
+                                )
+                                .clicked();
+                            builtin = ui.button("Built-in scene").clicked();
+                        });
+                        if let Some(error) = &error {
+                            ui.colored_label(egui::Color32::LIGHT_RED, error);
+                        }
+                        ui.separator();
+                        if imported {
+                            let before = up;
+                            egui::ComboBox::from_label("Up axis")
+                                .selected_text(axes[up].0)
+                                .show_ui(ui, |ui| {
+                                    for (index, (label, _)) in axes.iter().enumerate() {
+                                        ui.selectable_value(&mut up, index, *label);
+                                    }
+                                });
+                            fit = ui.button("Fit scene").clicked() || up != before;
+                        } else {
+                            ui.checkbox(&mut paused, "Pause animation");
+                            ui.add(
+                                egui::Slider::new(&mut stretch, 0.7..=1.6)
+                                    .text("Covariance stretch"),
+                            );
+                        }
+                        if ui
+                            .checkbox(&mut gpu, "GPU preparation and sorting")
+                            .changed()
+                        {
+                            lab.splats.set_gpu_preparation_enabled(gpu);
+                        }
+                        let count: usize = lab
+                            .splats
+                            .scene
+                            .instances
+                            .iter()
+                            .map(|instance| instance.cloud.len())
+                            .sum();
+                        ui.label(format!("{count} splats"));
+                        ui.small("Drag to orbit · right-drag to pan · scroll to zoom");
+                    });
+            });
+            if builtin {
+                lab = self::lab();
+                lab.splats.set_gpu_preparation_enabled(gpu);
+                camera = self::camera();
+                imported = false;
+                name = "Built-in ceramic and halo".into();
+                error = None;
+                configure(&mut window, false);
+            }
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            if open {
+                match open_cloud().await {
+                    Some(Ok((filename, cloud))) => {
+                        camera = fit_camera(
+                            &cloud,
+                            axes[up].1,
+                            window.width() as f32 / window.height().max(1) as f32,
+                        );
+                        let mut scene = GaussianSplatScene::default();
+                        scene.add(Arc::new(cloud));
+                        lab = Lab {
+                            scene: SceneNode3d::empty(),
+                            splats: GaussianSplatRenderer::new(scene),
+                        };
                         lab.splats.set_gpu_preparation_enabled(gpu);
+                        imported = true;
+                        name = filename;
+                        error = None;
+                        configure(&mut window, true);
                     }
-                    let stats = lab.splats.stats();
-                    ui.label(format!(
-                        "{} input splats · {:.2} ms host preparation",
-                        stats.submitted_splats, stats.prepare_ms
-                    ));
-                    ui.small("Drag to orbit · right-drag to pan · scroll to zoom");
-                    ui.small(
-                        "Appearance only: splats do not supply metric surfaces or cast shadows.",
-                    );
-                });
-        });
-        if !paused {
-            time += 1.0 / 60.0;
+                    Some(Err(message)) => error = Some(message),
+                    None => {} // Cancellation preserves the current scene.
+                }
+            }
+            if fit && imported {
+                camera = fit_camera(
+                    &lab.splats.scene.instances[0].cloud,
+                    axes[up].1,
+                    window.width() as f32 / window.height().max(1) as f32,
+                );
+            }
         }
-        lab.animate(time, stretch);
+        if !imported {
+            if !paused {
+                time += 1.0 / 60.0;
+            }
+            lab.animate(time, stretch);
+        }
         if !window
             .render(
                 Some(&mut lab.scene),

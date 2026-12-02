@@ -79,7 +79,7 @@ const examples = {
     { name: 'raytracing_transparency', title: 'RT Transparency', description: 'Ray-traced transparency' },
   ],
   'Gaussian Splats': [
-    { name: 'gaussian_splats', title: 'Gaussian Appearance', description: 'Anisotropic splats, GPU sorting and PLY scenes' },
+    { name: 'gaussian_splats', title: 'Gaussian Appearance', description: 'Anisotropic splats, GPU sorting and local PLY files' },
   ],
   'Loading & Animation': [
     { name: 'gltf', title: 'glTF', description: 'glTF/GLB loading & skeletal animation' },
