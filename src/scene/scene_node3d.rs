@@ -543,7 +543,7 @@ impl SceneNodeData3d {
                 if let Some(dp) = p.upgrade() {
                     let mut dp = dp.borrow_mut();
                     dp.update();
-                    self.world_transform = self.local_transform * dp.world_transform;
+                    self.world_transform = dp.world_transform * self.local_transform;
                     self.world_scale = self.local_scale * dp.local_scale;
                     self.up_to_date = true;
                     return;
