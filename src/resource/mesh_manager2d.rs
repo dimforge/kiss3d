@@ -107,8 +107,8 @@ impl MeshManager2d {
         // Do not initialize an unused GPU manager while tearing down the context.
         // Taking the whole manager also releases its default material and allows
         // a later window on this thread to recreate resources on its new device.
-        KEY_MESH_MANAGER.with(|manager| {
-            manager.borrow_mut().take();
-        });
+        // Release the TLS borrow before running resource destructors.
+        let resources = KEY_MESH_MANAGER.with(|manager| manager.borrow_mut().take());
+        drop(resources);
     }
 }

@@ -689,8 +689,8 @@ impl Window {
                             .render(0, camera, &lights, &mut pp, &prepass_ctx);
                     }
                     if self.ssao_enabled {
-                        let (_, proj) = camera.view_transform_pair(0);
-                        ssao.compute(&mut encoder, proj, &mut self.gpu_timer);
+                        let (view, proj) = camera.view_transform_pair(0);
+                        ssao.compute(&mut encoder, proj, view.to_mat4(), &mut self.gpu_timer);
                     }
                 }
             }

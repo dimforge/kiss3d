@@ -1498,7 +1498,7 @@ fn shade(in: VertexOutput) -> vec4<f32> {
 // world-space geometric normal + linear roughness, and F0 + metallic (for the SSR
 // BRDF weighting). Uses object uniforms only (no texture maps / tangent frame), so
 // it stays cheap and binding-light. Depth is written by the pipeline. SSAO reads
-// only @location(0); the rest is unused unless SSR is enabled.
+// positions and normals; SSR also uses the material and reflection parameters.
 struct PrepassOutput {
     @location(0) viewpos: vec4<f32>,
     @location(1) normal_roughness: vec4<f32>,

@@ -13,6 +13,7 @@ use glamx::Mat4;
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct SsaoUniforms {
     proj: [[f32; 4]; 4],
+    view: [[f32; 4]; 4],
     inv_resolution: [f32; 2],
     radius: f32,
     bias: f32,
@@ -59,7 +60,7 @@ pub struct Ssao {
     viewpos: Target,
     depth: Target,
     // G-buffer targets shared with SSR: world normal + roughness, F0 + metallic, and
-    // per-object SSR params. Written by the same prepass; unused by SSAO itself.
+    // per-object SSR params. SSAO also reads the world normals.
     normal: Target,
     material: Target,
     ssr_params: Target,
@@ -88,41 +89,54 @@ impl Ssao {
             ..Default::default()
         });
 
-        let make_layout = |label: &str| {
+        let make_layout = |label: &str, with_normal: bool| {
+            let mut entries = vec![
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ];
+            if with_normal {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                });
+            }
             ctxt.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some(label),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
+                entries: &entries,
             })
         };
-        let ssao_layout = make_layout("ssao_layout");
-        let blur_layout = make_layout("ssao_blur_layout");
+        let ssao_layout = make_layout("ssao_layout", true);
+        let blur_layout = make_layout("ssao_blur_layout", false);
 
         let make_pipeline = |label: &str, src: &str, layout: &wgpu::BindGroupLayout| {
             let shader = ctxt.create_shader_module(Some(label), src);
@@ -331,13 +345,14 @@ impl Ssao {
         &self.ao_blur.view
     }
 
-    /// Runs the SSAO + blur passes. The view-position prepass must already have
-    /// been rendered into [`viewpos_view`](Self::viewpos_view). `proj` is the
-    /// camera projection used to project samples back to screen space.
+    /// Runs the SSAO + blur passes after rendering view positions and world
+    /// normals into the prepass targets. `view` rotates normals into view space;
+    /// `proj` projects samples back to screen space.
     pub(crate) fn compute(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         proj: Mat4,
+        view: Mat4,
         gpu: &mut crate::renderer::timings::GpuTimer,
     ) {
         let ctxt = Context::get();
@@ -348,6 +363,7 @@ impl Ssao {
             0,
             bytemuck::bytes_of(&SsaoUniforms {
                 proj: proj.to_cols_array_2d(),
+                view: view.to_cols_array_2d(),
                 inv_resolution: inv_res,
                 radius: self.settings.radius,
                 bias: self.settings.bias,
@@ -362,7 +378,7 @@ impl Ssao {
             bytemuck::bytes_of(&[inv_res[0], inv_res[1], 0.0, 0.0]),
         );
 
-        // SSAO pass: view-position -> raw AO.
+        // SSAO pass: view-position + world normal -> raw AO.
         let ssao_bg = ctxt.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ssao_bg"),
             layout: &self.ssao_layout,
@@ -378,6 +394,10 @@ impl Ssao {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: self.ssao_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.normal.view),
                 },
             ],
         });
