@@ -16,6 +16,11 @@ pub(crate) use self::reflector::ReflectorOit;
 pub use self::reflector::{MirrorCamera, Reflector};
 pub use self::renderer::Renderer3d;
 pub use self::skybox::Skybox;
+pub use self::splats::{
+    GaussianSplat, GaussianSplatCloud, GaussianSplatError, GaussianSplatInstance,
+    GaussianSplatRenderer, GaussianSplatScene, GaussianSplatSettings, GaussianSplatStats,
+    SplatColorSpace, SplatObservationPolicy, SPLAT_COVERAGE_FORMAT,
+};
 pub use self::ssao::{Ssao, SsaoSettings};
 pub use self::ssr::{Ssr, SsrMaterial, SsrSettings};
 pub use self::timings::RenderTimings;
@@ -34,6 +39,7 @@ pub mod reflection_probe;
 pub mod reflector;
 mod renderer;
 mod skybox;
+pub mod splats;
 mod ssao;
 mod ssr;
 pub mod timings;

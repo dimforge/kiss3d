@@ -128,6 +128,10 @@ pub struct Window {
     /// Instant the previous frame started, to derive the wall-clock frame-to-frame
     /// period ([`RenderTimings::frame_wall`]). `None` until the first frame.
     pub(super) last_frame_instant: Option<web_time::Instant>,
+    /// Browser surfaces do not enforce native maximum-frame-latency hints.
+    /// Keep at most two visible frames queued, without blocking the JS thread.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) pending_web_frame: Option<oneshot::Receiver<()>>,
     /// GPU timestamp-query timer (disabled if the device lacks `TIMESTAMP_QUERY`).
     pub(super) gpu_timer: GpuTimer,
     #[cfg(feature = "egui")]
@@ -1065,6 +1069,8 @@ impl Window {
             close_modifiers: None,
             last_timings: None,
             last_frame_instant: None,
+            #[cfg(target_arch = "wasm32")]
+            pending_web_frame: None,
             gpu_timer: GpuTimer::new(),
             canvas,
             events: Rc::new(event_receive),
@@ -1151,6 +1157,8 @@ impl Window {
             close_modifiers: None,
             last_timings: None,
             last_frame_instant: None,
+            #[cfg(target_arch = "wasm32")]
+            pending_web_frame: None,
             gpu_timer: GpuTimer::new(),
             canvas,
             events: Rc::new(event_receive),

@@ -88,6 +88,13 @@ thread_local! {
     static GLOBALS: RefCell<Option<DeformGlobals>> = const { RefCell::new(None) };
 }
 
+/// Releases cached device-owned layouts/buffers before a context is destroyed.
+pub(crate) fn reset_globals() {
+    GLOBALS.with(|cell| {
+        cell.borrow_mut().take();
+    });
+}
+
 impl DeformGlobals {
     fn new() -> Self {
         let ctxt = Context::get();

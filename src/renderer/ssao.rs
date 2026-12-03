@@ -218,7 +218,6 @@ impl Ssao {
     }
 
     #[allow(clippy::type_complexity)]
-    #[allow(clippy::type_complexity)]
     fn make_targets(
         width: u32,
         height: u32,

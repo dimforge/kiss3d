@@ -781,6 +781,7 @@ impl Window {
                 drop(wgpu_render_pass);
 
                 if let Some(ref mut renderer) = renderer {
+                    renderer.prepare(pass, camera, &mut encoder, &render_context);
                     // Create a separate render pass for custom renderers
                     let mut custom_render_pass =
                         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1297,28 +1298,15 @@ impl Window {
         });
 
         #[cfg(target_arch = "wasm32")]
-        {
-            use wasm_bindgen::JsCast;
-            use web_sys::wasm_bindgen::closure::Closure;
-
-            if let Some(window) = web_sys::window() {
-                let (s, r) = oneshot::channel();
-
-                let closure = Closure::once(move || s.send(()).unwrap());
-
-                window
-                    .request_animation_frame(closure.as_ref().unchecked_ref())
-                    .unwrap();
-
-                r.await.unwrap();
-            }
-        }
+        self.pace_web_frame().await;
 
         // iOS's analogue of the requestAnimationFrame wait above: the app
         // future is polled once per winit loop turn (see `window::ios`), so
         // yielding here paces the render loop to one frame per turn.
         #[cfg(target_os = "ios")]
-        super::ios::next_frame().await;
+        if !self.hidden {
+            super::ios::next_frame().await;
+        }
 
         !self.should_close()
     }
@@ -1541,25 +1529,44 @@ impl Window {
         });
 
         #[cfg(target_arch = "wasm32")]
-        {
-            use wasm_bindgen::JsCast;
-            use web_sys::wasm_bindgen::closure::Closure;
-
-            if let Some(window) = web_sys::window() {
-                let (s, r) = oneshot::channel();
-                let closure = Closure::once(move || s.send(()).unwrap());
-                window
-                    .request_animation_frame(closure.as_ref().unchecked_ref())
-                    .unwrap();
-                r.await.unwrap();
-            }
-        }
+        self.pace_web_frame().await;
 
         // Same pacing as the rasterizer path: one frame per winit loop turn.
         #[cfg(target_os = "ios")]
-        super::ios::next_frame().await;
+        if !self.hidden {
+            super::ios::next_frame().await;
+        }
 
         !self.should_close()
+    }
+
+    /// Bound WebGPU submissions as well as animation callbacks. A fast CPU can
+    /// otherwise queue seconds of expensive views while input keeps advancing.
+    #[cfg(target_arch = "wasm32")]
+    async fn pace_web_frame(&mut self) {
+        use wasm_bindgen::JsCast;
+        use web_sys::wasm_bindgen::closure::Closure;
+        let Some(window) = web_sys::window().filter(|_| !self.hidden) else {
+            return;
+        };
+        let ctxt = Context::get();
+        if ctxt.adapter.get_info().backend == wgpu::Backend::BrowserWebGpu {
+            let (sender, receiver) = oneshot::channel();
+            ctxt.queue.on_submitted_work_done(move || {
+                let _ = sender.send(());
+            });
+            if let Some(previous) = self.pending_web_frame.replace(receiver) {
+                let _ = previous.await;
+            }
+        }
+        let (sender, receiver) = oneshot::channel();
+        let closure = Closure::once(move || {
+            let _ = sender.send(());
+        });
+        window
+            .request_animation_frame(closure.as_ref().unchecked_ref())
+            .unwrap();
+        let _ = receiver.await;
     }
 
     /// Drops the lines, points and text queued for a frame that is skipped.

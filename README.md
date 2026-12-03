@@ -41,6 +41,10 @@ with as little friction as possible.
 * Change an object's transform.
 * Create basic post-processing effects.
 
+See [Gaussian splat rendering](docs/gaussian-splats.md) for portable GPU preparation,
+sorting and PLY imports. Run `cargo run --example gaussian_splats --features egui`
+for the built-in scene, then use **Open PLY…** to view a local splat file.
+
 As an example, creating a scene with a red, rotating cube with a light attached
 to the camera is as simple as:
 
