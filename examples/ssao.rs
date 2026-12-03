@@ -1,8 +1,8 @@
 //! Screen-space ambient occlusion: contact shading and grazing-angle flat surfaces.
 //!
-//! Run: `cargo run --example ssao` (no optional features needed).
-//! Space toggles SSAO; 1/2/3 select the grazing floor/contact/tilted-floor scenes;
-//! M toggles camera motion; R restores the selected view. Drag/scroll to orbit/zoom.
+//! Run: `cargo run --features egui --example ssao`.
+//! Use the panel to toggle SSAO, tune its settings, choose a scene, or animate and
+//! reset the camera. Drag/scroll outside the panel to orbit/zoom.
 //!
 //! The flat views reproduce the position-derived-normal banding regression. With
 //! G-buffer normals they stay smooth while SSAO still shades real contact edges.
@@ -91,39 +91,69 @@ async fn main() {
         }
     }
 
+    #[cfg(feature = "egui")]
+    interactive().await;
+    #[cfg(not(feature = "egui"))]
+    panic!("The 'egui' feature must be enabled: cargo run --features egui --example ssao");
+}
+
+#[cfg(feature = "egui")]
+async fn interactive() {
+    use kiss3d::renderer::SsaoSettings;
+
     let mut window = Window::new("Kiss3d: SSAO").await;
     configure(&mut window);
     let mut view = 1;
     let (mut scene, mut camera) = make_scene(view);
     let mut enabled = true;
     let mut moving = false;
-    let font = Font::default();
+    let mut settings = SsaoSettings::default();
     let mut previous_frame = web_time::Instant::now();
 
     while window.render_3d(&mut scene, &mut camera).await {
         let now = web_time::Instant::now();
         let dt = (now - previous_frame).as_secs_f32().min(0.1);
         previous_frame = now;
-        let mut reset = false;
-        for event in window.events().iter() {
-            if let WindowEvent::Key(key, Action::Press, _) = event.value {
-                match key {
-                    Key::Space => enabled = !enabled,
-                    Key::M => moving = !moving,
-                    Key::R => reset = true,
-                    Key::Key1 | Key::Key2 | Key::Key3 => {
-                        view = match key {
-                            Key::Key1 => 0,
-                            Key::Key2 => 1,
-                            _ => 2,
-                        };
-                        reset = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if reset {
+        let previous_view = view;
+        let mut reset_view = false;
+        window.draw_ui(|ctx| {
+            egui::Window::new("Screen-space ambient occlusion")
+                .default_width(310.0)
+                .show(ctx, |ui| {
+                    ui.checkbox(&mut enabled, "Enable SSAO");
+                    ui.add_enabled_ui(enabled, |ui| {
+                        ui.add(egui::Slider::new(&mut settings.radius, 0.05..=2.0).text("Radius"));
+                        ui.add(
+                            egui::Slider::new(&mut settings.bias, 0.001..=0.1)
+                                .logarithmic(true)
+                                .text("Depth bias"),
+                        );
+                        ui.add(egui::Slider::new(&mut settings.intensity, 0.0..=3.0).text("Intensity"));
+                        ui.add(egui::Slider::new(&mut settings.power, 0.1..=4.0).text("Contrast"));
+                        if ui.button("Reset SSAO settings").clicked() {
+                            settings = SsaoSettings::default();
+                        }
+                    });
+                    ui.separator();
+                    egui::ComboBox::from_label("Scene")
+                        .selected_text(VIEW_NAMES[view])
+                        .show_ui(ui, |ui| {
+                            for (index, name) in VIEW_NAMES.iter().enumerate() {
+                                ui.selectable_value(&mut view, index, *name);
+                            }
+                        });
+                    ui.checkbox(&mut moving, "Animate camera");
+                    reset_view = ui.button("Reset view").clicked();
+                    ui.label("Drag and scroll outside the panel to orbit and zoom.");
+                    ui.separator();
+                    ui.label(if view == 1 {
+                        "Toggle SSAO to compare shading around contact edges."
+                    } else {
+                        "With SSAO enabled, the flat surface should stay smooth as the camera moves."
+                    });
+                });
+        });
+        if reset_view || view != previous_view {
             (scene, camera) = make_scene(view);
             moving = false;
         }
@@ -131,25 +161,6 @@ async fn main() {
             camera.set_yaw(camera.yaw() + 0.2 * dt);
         }
         window.set_ssao_enabled(enabled);
-        let status = format!(
-            "{} | SSAO {} | camera motion {}",
-            VIEW_NAMES[view],
-            if enabled { "ON" } else { "OFF" },
-            if moving { "ON" } else { "OFF" },
-        );
-        window.set_title(&format!("Kiss3d: {status}"));
-        for (row, label) in [
-            status.as_str(),
-            "Space: SSAO on/off | 1: grazing floor | 2: contacts | 3: tilted floor",
-            "Drag/scroll: orbit/zoom | M: camera motion | R: reset view",
-            "Flat floors should stay smooth with SSAO on; contact edges should darken.",
-        ]
-        .iter()
-        .enumerate()
-        {
-            let position = Vec2::new(12.0, 12.0 + row as f32 * 25.0);
-            window.draw_text(label, position + Vec2::splat(1.5), 22.0, &font, BLACK);
-            window.draw_text(label, position, 22.0, &font, WHITE);
-        }
+        *window.ssao_settings_mut() = settings;
     }
 }
