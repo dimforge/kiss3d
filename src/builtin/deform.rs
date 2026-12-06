@@ -90,9 +90,9 @@ thread_local! {
 
 /// Releases cached device-owned layouts/buffers before a context is destroyed.
 pub(crate) fn reset_globals() {
-    GLOBALS.with(|cell| {
-        cell.borrow_mut().take();
-    });
+    // Release the TLS borrow before running resource destructors.
+    let resources = GLOBALS.with(|cell| cell.borrow_mut().take());
+    drop(resources);
 }
 
 impl DeformGlobals {
@@ -307,4 +307,95 @@ pub fn build_deform_bind_group(
             ],
         })
     })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::prelude::*;
+    use crate::resource::MaterialManager2d;
+    use std::rc::Rc;
+
+    #[test]
+    fn resetting_unused_deform_cache_does_not_initialize_gpu_resources() {
+        std::thread::spawn(|| {
+            reset_globals();
+            reset_globals();
+            GLOBALS.with(|cell| assert!(cell.borrow().is_none()));
+            assert!(!Context::is_initialized());
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Run in a child process as well as a fresh thread: successful test output
+    /// must include normal process shutdown, where the original driver crash occurred.
+    #[test]
+    #[ignore = "requires a GPU device"]
+    fn offscreen_resources_survive_other_windows_and_release_before_exit() {
+        const CHILD: &str = "KISS3D_GPU_CLEANUP_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "builtin::deform::tests::offscreen_resources_survive_other_windows_and_release_before_exit",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "GPU cleanup child exited with {}", status);
+            return;
+        }
+        std::thread::spawn(|| {
+            pollster::block_on(async {
+                reset_globals();
+                MaterialManager2d::reset_global_manager();
+                assert!(!Context::is_initialized());
+                // Recreate everything on a fresh device after the last window closes.
+                for _ in 0..2 {
+                    let mut first = OffscreenSurface::new(65, 49).await;
+                    let mut second = OffscreenSurface::new(65, 49).await;
+                    let mut scene = SceneNode3d::empty();
+                    scene.add_cube(1.0, 1.0, 1.0).set_color(RED);
+                    let mut camera = OrbitCamera3d::new(Vec3::new(2.0, 2.0, 3.0), Vec3::ZERO);
+                    let material = MaterialManager2d::get_global_manager(|manager| {
+                        Rc::downgrade(&manager.get_default())
+                    });
+                    // Explicitly initialize the fallback buffers, even if the scene
+                    // has no skinned mesh and the renderer would otherwise skip them.
+                    drop(deform_bind_group_layout());
+                    let rgb = first.render_image_3d(&mut scene, &mut camera).await;
+                    let depth = first.snap_depth_raw(&mut scene, &mut camera);
+                    assert_eq!(rgb.dimensions(), (65, 49));
+                    assert_eq!(depth.len(), 65 * 49);
+                    assert!(depth.iter().all(|d| d.is_finite() && *d >= 0.0));
+                    assert!(depth.iter().any(|d| *d > 0.0));
+                    let other_rgb = second.render_image_3d(&mut scene, &mut camera).await;
+                    let other_depth = second.snap_depth_raw(&mut scene, &mut camera);
+                    assert_eq!(rgb, other_rgb);
+                    assert_eq!(depth, other_depth);
+                    drop(first);
+                    assert_eq!(Context::window_count(), 1);
+                    assert!(Context::is_initialized());
+                    assert!(material.upgrade().is_some());
+                    GLOBALS.with(|cell| assert!(cell.borrow().is_some()));
+                    assert_eq!(rgb, second.render_image_3d(&mut scene, &mut camera).await);
+                    assert_eq!(depth, second.snap_depth_raw(&mut scene, &mut camera));
+                    drop(scene);
+                    drop(second);
+                    assert_eq!(Context::window_count(), 0);
+                    assert!(!Context::is_initialized());
+                    assert!(material.upgrade().is_none());
+                    GLOBALS.with(|cell| assert!(cell.borrow().is_none()));
+                    reset_globals();
+                    MaterialManager2d::reset_global_manager();
+                    Context::reset();
+                }
+            })
+        })
+        .join()
+        .unwrap();
+    }
 }

@@ -102,8 +102,74 @@ impl MaterialManager2d {
         // Do not initialize an unused GPU manager while tearing down the context.
         // Taking the whole manager also releases its default material and allows
         // a later window on this thread to recreate resources on its new device.
+        // Release the TLS borrow before running resource destructors.
+        let resources = KEY_MATERIAL_MANAGER.with(|manager| manager.borrow_mut().take());
+        drop(resources);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_releases_default_material_after_ending_tls_borrow() {
+        use crate::camera::Camera2d;
+        use crate::resource::{GpuData, GpuMesh2d, RenderContext2d};
+        use crate::scene::{InstancesBuffer2d, ObjectData2d};
+        use glamx::{Pose2, Vec2};
+        use std::cell::Cell;
+
+        struct DropProbe(Rc<Cell<bool>>);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                // Custom materials may inspect the manager from their destructor.
+                KEY_MATERIAL_MANAGER.with(|manager| assert!(manager.borrow_mut().is_none()));
+                self.0.set(true);
+            }
+        }
+        impl Material2d for DropProbe {
+            fn create_gpu_data(&self) -> Box<dyn GpuData> {
+                unreachable!()
+            }
+            fn render(
+                &mut self,
+                _: Pose2,
+                _: Vec2,
+                _: &mut dyn Camera2d,
+                _: &ObjectData2d,
+                _: &mut GpuMesh2d,
+                _: &mut InstancesBuffer2d,
+                _: &mut dyn GpuData,
+                _: &mut wgpu::RenderPass<'_>,
+                _: &RenderContext2d,
+            ) {
+                unreachable!()
+            }
+        }
+
+        let dropped = Rc::new(Cell::new(false));
         KEY_MATERIAL_MANAGER.with(|manager| {
-            manager.borrow_mut().take();
+            *manager.borrow_mut() = Some(MaterialManager2d {
+                default_material: Rc::new(RefCell::new(Box::new(DropProbe(dropped.clone())))),
+                materials: HashMap::new(),
+            });
         });
+        MaterialManager2d::reset_global_manager();
+        assert!(dropped.get());
+        MaterialManager2d::reset_global_manager();
+    }
+
+    #[test]
+    fn resetting_unused_manager_does_not_initialize_gpu_resources() {
+        std::thread::spawn(|| {
+            assert!(!crate::context::Context::is_initialized());
+            MaterialManager2d::reset_global_manager();
+            MaterialManager2d::reset_global_manager();
+            KEY_MATERIAL_MANAGER.with(|manager| assert!(manager.borrow().is_none()));
+            assert!(!crate::context::Context::is_initialized());
+        })
+        .join()
+        .unwrap();
     }
 }

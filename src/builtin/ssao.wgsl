@@ -1,13 +1,14 @@
 import package::common::{fullscreen_triangle_xy, fullscreen_uv_from_clip};
 // Screen-space ambient occlusion from the view-position prepass.
 //
-// For each pixel it reconstructs the view-space normal from neighboring
-// positions, samples a hemisphere of points oriented by that normal, projects
+// For each pixel it transforms the G-buffer normal into view space,
+// samples a hemisphere of points oriented by that normal, projects
 // each back to screen, and counts how many are occluded by nearer geometry. The
 // result (1 = unoccluded) darkens the ambient term in the main shader.
 
 struct SsaoUniforms {
     proj: mat4x4<f32>,
+    view: mat4x4<f32>,
     inv_resolution: vec2<f32>,
     radius: f32,
     bias: f32,
@@ -19,6 +20,7 @@ struct SsaoUniforms {
 @group(0) @binding(0) var t_viewpos: texture_2d<f32>;
 @group(0) @binding(1) var s_pt: sampler;
 @group(0) @binding(2) var<uniform> u: SsaoUniforms;
+@group(0) @binding(3) var t_normal: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -55,17 +57,24 @@ fn kernel(i: i32) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let center = textureSampleLevel(t_viewpos, s_pt, in.uv, 0.0);
+    // Load both attributes from the same texel, without blending across silhouettes.
+    let pixel = vec2<i32>(in.pos.xy);
+    let center = textureLoad(t_viewpos, pixel, 0);
     if center.a < 0.5 {
         return vec4<f32>(1.0); // background: unoccluded
     }
     let p = center.xyz;
 
-    // Reconstruct the view-space normal from neighboring positions.
-    let px = textureSampleLevel(t_viewpos, s_pt, in.uv + vec2<f32>(u.inv_resolution.x, 0.0), 0.0).xyz;
-    let py = textureSampleLevel(t_viewpos, s_pt, in.uv + vec2<f32>(0.0, u.inv_resolution.y), 0.0).xyz;
-    var n = normalize(cross(px - p, py - p));
-    if n.z < 0.0 {
+    // Half-float position differences lose precision on distant/grazing surfaces.
+    // The prepass already stores a geometric world normal; the view transform's
+    // rotation (w = 0) brings it into the same space as the sampled positions.
+    let world_normal = textureLoad(t_normal, pixel, 0).xyz;
+    if dot(world_normal, world_normal) < 1e-6 {
+        return vec4<f32>(1.0);
+    }
+    var n = normalize((u.view * vec4<f32>(world_normal, 0.0)).xyz);
+    // Match the visible side of double-sided geometry, including off-axis views.
+    if dot(n, -p) < 0.0 {
         n = -n;
     }
 
