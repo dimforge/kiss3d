@@ -101,22 +101,17 @@ impl Denoise {
 
         let shader = ctxt.create_shader_module(
             Some("rt_denoise_shader"),
-            &crate::builtin::compile_shader_with_common(
-                "package::denoise",
-                include_str!("../../builtin/raytrace/denoise.wgsl"),
-            ),
+            crate::builtin::linked("package::denoise", &[]),
         );
 
-        let pipeline = ctxt
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("rt_denoise_pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+        let pipeline = ctxt.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("rt_denoise_pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
 
         Denoise {
             pipeline,

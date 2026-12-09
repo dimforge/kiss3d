@@ -94,10 +94,25 @@ Thanks to all the Rustaceans for their help, and their OpenGL bindings.
 #![allow(clippy::module_inception)]
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::type_complexity)]
+#![cfg_attr(
+    target_arch = "wasm32",
+    allow(
+        clippy::arc_with_non_send_sync,
+        reason = "wgpu's handles are not Send on the web, which runs one thread"
+    )
+)]
+#![cfg_attr(
+    target_os = "android",
+    allow(
+        clippy::missing_const_for_thread_local,
+        reason = "every thread_local here is const already; Android's emulated ones read as not"
+    )
+)]
 
 #[macro_use]
 extern crate bitflags;
 extern crate num_traits as num;
+#[cfg(feature = "text")]
 extern crate rusttype;
 #[cfg(feature = "serde")]
 extern crate serde;
@@ -106,6 +121,10 @@ extern crate serde;
 pub extern crate egui;
 
 pub use glamx;
+
+// The material traits are written in wgpu types, so an implementor must name
+// them: re-exported so it uses this crate's wgpu and cannot drift to another.
+pub use wgpu;
 
 // Re-export the procedural macro and its runtime dependencies
 pub use kiss3d_macro::main;
@@ -140,11 +159,18 @@ pub mod procedural;
 pub mod renderer;
 pub mod resource;
 pub mod scene;
+#[cfg(feature = "text")]
 pub mod text;
 pub mod window;
 
+// Linked for its `wasm_js` feature alone, which egui's hasher needs.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use getrandom as _;
+
 #[cfg(test)]
 mod shader_validity;
+#[cfg(test)]
+mod test_gpu;
 
 pub mod prelude {
     pub use crate::builtin::*;
@@ -158,6 +184,7 @@ pub mod prelude {
     pub use crate::renderer::*;
     pub use crate::resource::*;
     pub use crate::scene::*;
+    #[cfg(feature = "text")]
     pub use crate::text::*;
     pub use crate::window::*;
     pub use glamx::{

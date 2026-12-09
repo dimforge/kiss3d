@@ -56,7 +56,8 @@ impl OffscreenSurface {
         }
     }
 
-    /// Creates a new off-screen surface with custom setup options (e.g. MSAA).
+    /// Creates a new off-screen surface with custom setup options, its scene
+    /// multisampled at `setup.samples`.
     pub async fn with_setup(width: u32, height: u32, setup: CanvasSetup) -> OffscreenSurface {
         OffscreenSurface {
             window: Window::do_new_headless(width, height, Some(setup)).await,
@@ -120,6 +121,26 @@ impl OffscreenSurface {
                 renderer,
                 post_processing,
             )
+            .await;
+    }
+
+    /// Renders one frame through both post-processing chains: `film` on the HDR
+    /// film before bloom and the tonemap, `post` on the LDR image after them.
+    /// See [`Window::render_chains`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_chains(
+        &mut self,
+        scene: Option<&mut SceneNode3d>,
+        scene_2d: Option<&mut SceneNode2d>,
+        camera: Option<&mut dyn Camera3d>,
+        camera_2d: Option<&mut dyn Camera2d>,
+        renderer: Option<&mut dyn Renderer3d>,
+        film: &mut [&mut dyn PostProcessingEffect],
+        post: &mut [&mut dyn PostProcessingEffect],
+    ) {
+        let _ = self
+            .window
+            .render_chains(scene, scene_2d, camera, camera_2d, renderer, film, post)
             .await;
     }
 
@@ -443,8 +464,156 @@ impl OffscreenSurface {
     #[cfg(feature = "egui")]
     pub fn draw_ui<F>(&mut self, ui_fn: F)
     where
-        F: FnOnce(&egui::Context),
+        F: FnMut(&egui::Context),
     {
         self.window.draw_ui(ui_fn);
+    }
+
+    /// Redraws the last UI on the frames that build none. See
+    /// [`Window::set_ui_retained`].
+    #[cfg(feature = "egui")]
+    pub fn set_ui_retained(&mut self, retained: bool) {
+        self.window.set_ui_retained(retained);
+    }
+
+    /// Whether the last UI is redrawn on a frame that builds none.
+    #[cfg(feature = "egui")]
+    pub fn ui_retained(&self) -> bool {
+        self.window.ui_retained()
+    }
+
+    /// Drops the UI built by the last `draw_ui`. See [`Window::clear_ui`].
+    #[cfg(feature = "egui")]
+    pub fn clear_ui(&mut self) {
+        self.window.clear_ui();
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::OffscreenSurface;
+    use crate::camera::{CoordinateSystem2d, FixedView2d, OrbitCamera3d};
+    use crate::color::Color;
+    use crate::scene::{SceneNode2d, SceneNode3d};
+    use crate::test_gpu::{luma_at, on_gpu, on_gpu_with};
+    use crate::window::{CanvasSetup, NumSamples};
+    use glamx::Vec3;
+
+    /// Pixels part-way between the black background and the white shapes: the
+    /// blended edge samples MSAA leaves.
+    fn edge_pixels(surface: &OffscreenSurface) -> usize {
+        surface
+            .snap_image()
+            .pixels()
+            .filter(|p| (40..215).contains(&p.0[1]))
+            .count()
+    }
+
+    async fn render_tilted_shapes(surface: &mut OffscreenSurface) {
+        let mut scene = SceneNode3d::empty();
+        scene
+            .add_cube(1.5, 1.5, 1.5)
+            .set_emissive(Color::new(4.0, 4.0, 4.0, 1.0))
+            .set_rotation(glamx::Quat::from_rotation_z(0.4));
+        let mut camera = OrbitCamera3d::new(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO);
+        surface.render_3d(&mut scene, &mut camera).await;
+        let mut flat = SceneNode2d::empty();
+        flat.add_rectangle(20.0, 20.0)
+            .set_position(glamx::Vec2::new(-20.0, 20.0))
+            .set_rotation(0.4);
+        let mut camera_2d = FixedView2d::new(CoordinateSystem2d::default(), false);
+        surface.render_2d(&mut flat, &mut camera_2d).await;
+    }
+
+    /// Edge pixels of the tilted shapes at `samples`.
+    fn edge_pixels_at(samples: NumSamples) -> usize {
+        let mut count = 0;
+        on_gpu_with(
+            CanvasSetup {
+                samples,
+                ..CanvasSetup::default()
+            },
+            async |surface| {
+                assert_eq!(surface.window().canvas.sample_count(), samples as u32);
+                render_tilted_shapes(surface).await;
+                count = edge_pixels(surface);
+            },
+        );
+        count
+    }
+
+    #[test]
+    fn a_surface_that_never_drew_2d_drops_cleanly() {
+        on_gpu(8, 8, async |_| {});
+    }
+
+    #[test]
+    fn a_second_surface_on_the_same_thread_draws_like_the_first() {
+        for _ in 0..2 {
+            on_gpu(32, 32, async |surface| {
+                let mut scene = SceneNode3d::empty();
+                scene
+                    .add_cube(2.0, 2.0, 2.0)
+                    .set_emissive(Color::new(4.0, 4.0, 4.0, 1.0));
+                let mut camera = OrbitCamera3d::new(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO);
+                surface.render_3d(&mut scene, &mut camera).await;
+                assert!(luma_at(surface, 16, 16) > 0.5);
+
+                let mut flat = SceneNode2d::empty();
+                flat.add_rectangle(10.0, 10.0);
+                let mut camera_2d = FixedView2d::new(CoordinateSystem2d::default(), false);
+                surface.render_2d(&mut flat, &mut camera_2d).await;
+                assert!(luma_at(surface, 16, 16) > 0.5);
+                assert!(luma_at(surface, 2, 2) < 0.1);
+            });
+        }
+    }
+
+    #[test]
+    fn an_offscreen_surface_draws_at_the_sample_count_it_asks() {
+        let single = edge_pixels_at(NumSamples::One);
+        let four = edge_pixels_at(NumSamples::Four);
+        assert!(four > single + 10, "{} {}", single, four);
+    }
+
+    /// A press and its release read through `events()` in one frame, as a
+    /// tap delivers them. Fed only at render, the pass that frame answered the
+    /// frame before, and a host skipping passes left the click unanswered.
+    #[cfg(feature = "egui")]
+    #[test]
+    fn a_click_read_before_the_pass_is_answered_by_that_pass() {
+        use crate::event::{Action, Modifiers, MouseButton, WindowEvent};
+        let button = |ctx: &egui::Context| {
+            egui::Area::new(egui::Id::unique("go"))
+                .fixed_pos(egui::pos2(20.0, 20.0))
+                .show(ctx, |ui| ui.button("go"))
+                .inner
+        };
+        on_gpu(200, 100, async |surface| {
+            let mut flat = SceneNode2d::empty();
+            let mut camera_2d = FixedView2d::new(CoordinateSystem2d::default(), false);
+            let mut at = egui::Pos2::ZERO;
+            // A new area is hit-tested only once it has been shown a frame.
+            for _ in 0..3 {
+                surface.draw_ui(|ctx| at = button(ctx).rect.center());
+                surface.render_2d(&mut flat, &mut camera_2d).await;
+            }
+
+            let window = surface.window_mut();
+            let ppp = window.egui_pixels_per_point() as f64;
+            let none = Modifiers::empty();
+            window.unhandled_events.borrow_mut().extend([
+                WindowEvent::CursorPos(at.x as f64 * ppp, at.y as f64 * ppp, none),
+                WindowEvent::MouseButton(MouseButton::Button1, Action::Press, none),
+                WindowEvent::MouseButton(MouseButton::Button1, Action::Release, none),
+            ]);
+            assert!(window.has_unread_ui_input());
+
+            let mut clicked = false;
+            surface.draw_ui(|ctx| clicked |= button(ctx).clicked());
+            assert!(clicked);
+            surface.render_2d(&mut flat, &mut camera_2d).await;
+            assert!(!surface.window().has_unread_ui_input());
+        });
     }
 }

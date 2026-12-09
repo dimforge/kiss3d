@@ -6,6 +6,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+// Built on first use rather than by the thread-local itself, so a reset that
+// finds none has nothing to build: its default material needs a live window.
 thread_local!(static KEY_MATERIAL_MANAGER: RefCell<Option<MaterialManager2d>> = const { RefCell::new(None) });
 
 /// The material manager.
@@ -94,7 +96,8 @@ impl MaterialManager2d {
         }
     }
 
-    /// Resets the global material manager, releasing all GPU resources.
+    /// Resets the global material manager, releasing all GPU resources. The
+    /// next use builds a fresh one.
     ///
     /// This should be called before thread-local storage destruction begins
     /// to avoid TLS access order issues with wgpu internals.

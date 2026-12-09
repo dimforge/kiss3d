@@ -104,8 +104,10 @@ pub struct EnvLight<'a> {
 pub struct ProbeData {
     /// World-space center (capture viewpoint).
     pub center: Vec3,
-    /// Half-extents of the parallax/influence box (world AABB), centered on `center`.
+    /// Half-extents of the parallax/influence box, centered on `center`.
     pub half_extents: Vec3,
+    /// Orientation of the parallax/influence box (identity: axis-aligned).
+    pub orientation: glamx::Quat,
     /// Soft-edge width (world units) over which the probe fades to the global env.
     pub falloff: f32,
     /// Luminance multiplier.
@@ -239,6 +241,11 @@ pub trait Material3d {
     /// capture to clip geometry behind the mirror. `None` disables it. Default no-op.
     fn set_clip_plane(&mut self, _plane: Option<[f32; 4]>) {}
 
+    /// Supplies the clustered forward+ grid this frame's light culling uses:
+    /// clusters along screen X, screen Y and view depth. Called before `prepare`
+    /// each frame. Default no-op.
+    fn set_cluster_grid(&mut self, _grid: [u32; 3]) {}
+
     /// Supplies the clustered forward+ storage buffers for this frame (the light
     /// list, per-cluster light grid, and global light-index list). Called by the
     /// window after the light-culling compute pass when clustered lighting is
@@ -297,6 +304,11 @@ pub struct RenderContext2d {
     pub viewport_width: u32,
     /// The viewport height in pixels.
     pub viewport_height: u32,
+    /// The frame so far, a single-sample copy of the HDR film refreshed just
+    /// before each [`Material2d::reads_screen`] object draws; else `None`.
+    pub screen: Option<wgpu::TextureView>,
+    /// Bumped when `screen` is a new texture, so bind groups over it rebuild.
+    pub screen_generation: u64,
 }
 
 /// Context for 2D renderers that need to create their own render passes.
@@ -329,6 +341,12 @@ pub struct RenderContext2dEncoder<'a> {
 pub trait Material2d {
     /// Creates per-object GPU data for this material.
     fn create_gpu_data(&self) -> Box<dyn GpuData>;
+
+    /// Whether this material samples [`RenderContext2d::screen`]; the 2D pass
+    /// is split around each object that does, the film copied before it.
+    fn reads_screen(&self) -> bool {
+        false
+    }
 
     /// Called at the start of each frame before any objects are prepared.
     ///

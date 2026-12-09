@@ -36,7 +36,11 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
 
 fn to_target(color: vec3<f32>) -> vec4<f32> {
     if uni.params.z > 0.5 {
-        return vec4<f32>(pow(color, vec3<f32>(2.2)), 1.0);
+        // The sRGB target encodes by the sRGB curve: decode by it, so the
+        // view shows the bytes it computed.
+        let lo = color / 12.92;
+        let hi = pow((max(color, vec3<f32>(0.0)) + 0.055) / 1.055, vec3<f32>(2.4));
+        return vec4<f32>(select(hi, lo, color <= vec3<f32>(0.04045)), 1.0);
     }
     return vec4<f32>(color, 1.0);
 }

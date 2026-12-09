@@ -1,7 +1,12 @@
 //! A post-processing effect to highlight edges.
+//!
+//! The edges are found in the scene's depth, which the window hands every pass
+//! of a chain holding this effect, so it works first, last or in between.
 
 use crate::context::Context;
-use crate::post_processing::post_processing_effect::{PostProcessingContext, PostProcessingEffect};
+use crate::post_processing::post_processing_effect::{
+    FormatPipelines, PostProcessingContext, PostProcessingEffect,
+};
 use crate::resource::RenderTarget;
 use bytemuck::{Pod, Zeroable};
 
@@ -26,7 +31,7 @@ struct SobelUniforms {
 
 /// Post processing effect which draws detected edges on top of the original buffer.
 pub struct SobelEdgeHighlight {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: FormatPipelines,
     color_bind_group_layout: wgpu::BindGroupLayout,
     depth_bind_group_layout: wgpu::BindGroupLayout,
     #[allow(dead_code)]
@@ -34,7 +39,6 @@ pub struct SobelEdgeHighlight {
     uniform_buffer: wgpu::Buffer,
     uniform_bind_group: wgpu::BindGroup,
     vertex_buffer: wgpu::Buffer,
-    depth_sampler: wgpu::Sampler,
     shiftx: f32,
     shifty: f32,
     zn: f32,
@@ -71,28 +75,21 @@ impl SobelEdgeHighlight {
                 ],
             });
 
-        // Create bind group layout for depth texture + sampler
+        // The depth texture, read texel by texel as unfilterable float: GLES has no
+        // other way to read a depth texture without a comparison.
         let depth_bind_group_layout =
             ctxt.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("sobel_depth_bind_group_layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Depth,
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
                     },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                        count: None,
-                    },
-                ],
+                    count: None,
+                }],
             });
 
         // Create bind group layout for uniforms
@@ -124,10 +121,7 @@ impl SobelEdgeHighlight {
         // Load shader
         let shader = ctxt.create_shader_module(
             Some("sobel_shader"),
-            &crate::builtin::compile_shader_with_common(
-                "package::sobel",
-                include_str!("../builtin/sobel.wgsl"),
-            ),
+            crate::builtin::linked("package::sobel", &[]),
         );
 
         // Vertex buffer layout
@@ -141,42 +135,45 @@ impl SobelEdgeHighlight {
             }],
         };
 
-        let pipeline = ctxt.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("sobel_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(vertex_buffer_layout)],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: ctxt.surface_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState {
-                count: 1,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-            cache: None,
+        let pipeline = FormatPipelines::new(move |format| {
+            let ctxt = Context::get();
+            ctxt.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("sobel_pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(vertex_buffer_layout.clone())],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState {
+                    count: 1,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview_mask: None,
+                cache: None,
+            })
         });
 
         // Create full-screen quad vertices
@@ -218,19 +215,6 @@ impl SobelEdgeHighlight {
             }],
         });
 
-        // Create sampler for depth texture (must use Nearest for NonFiltering sampler type)
-        let depth_sampler = ctxt.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("sobel_depth_sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
-            compare: None,
-            ..Default::default()
-        });
-
         SobelEdgeHighlight {
             pipeline,
             color_bind_group_layout,
@@ -239,7 +223,6 @@ impl SobelEdgeHighlight {
             uniform_buffer,
             uniform_bind_group,
             vertex_buffer,
-            depth_sampler,
             shiftx: 0.0,
             shifty: 0.0,
             zn: 0.0,
@@ -257,7 +240,12 @@ impl PostProcessingEffect for SobelEdgeHighlight {
         self.zf = zfar;
     }
 
+    fn reads_depth(&self) -> bool {
+        true
+    }
+
     fn draw(&mut self, target: &RenderTarget, context: &mut PostProcessingContext) {
+        let pipeline = self.pipeline.get(context.output_format);
         let ctxt = Context::get();
 
         // Get the source textures and sampler from the render target
@@ -297,16 +285,10 @@ impl PostProcessingEffect for SobelEdgeHighlight {
         let depth_bind_group = ctxt.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sobel_depth_bind_group"),
             layout: &self.depth_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(depth_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.depth_sampler),
-                },
-            ],
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(depth_view),
+            }],
         });
 
         // Create render pass to the output view
@@ -330,12 +312,114 @@ impl PostProcessingEffect for SobelEdgeHighlight {
                     multiview_mask: None,
                 });
 
-            render_pass.set_pipeline(&self.pipeline);
+            render_pass.set_pipeline(&pipeline);
             render_pass.set_bind_group(0, &color_bind_group, &[]);
             render_pass.set_bind_group(1, &depth_bind_group, &[]);
             render_pass.set_bind_group(2, &self.uniform_bind_group, &[]);
             render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             render_pass.draw(0..4, 0..1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SobelEdgeHighlight;
+    use crate::camera::OrbitCamera3d;
+    use crate::color::{Color, WHITE};
+    use crate::post_processing::{Grayscales, PostProcessingEffect};
+    use crate::scene::SceneNode3d;
+    use crate::test_gpu::{on_gpu, on_gpu_with};
+    use crate::window::{CanvasSetup, NumSamples, OffscreenSurface};
+    use glamx::{Quat, Vec3};
+
+    /// Pixels of a bright cube on a bright background left dark by `chain`.
+    async fn dark_pixels(
+        surface: &mut OffscreenSurface,
+        chain: &mut [&mut dyn PostProcessingEffect],
+    ) -> usize {
+        let mut scene = SceneNode3d::empty();
+        scene
+            .add_cube(2.0, 2.0, 2.0)
+            .set_emissive(Color::new(4.0, 4.0, 4.0, 1.0))
+            .set_rotation(Quat::from_rotation_z(0.4));
+        let mut camera = OrbitCamera3d::new(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO);
+        surface.set_background_color(WHITE);
+        surface
+            .render_chain(Some(&mut scene), None, Some(&mut camera), None, None, chain)
+            .await;
+        surface
+            .snap_image()
+            .pixels()
+            .filter(|p| p.0[1] < 64)
+            .count()
+    }
+
+    /// The same, with `chain` run on the film before the tonemap.
+    async fn dark_film_pixels(
+        surface: &mut OffscreenSurface,
+        chain: &mut [&mut dyn PostProcessingEffect],
+    ) -> usize {
+        let mut scene = SceneNode3d::empty();
+        scene
+            .add_cube(2.0, 2.0, 2.0)
+            .set_emissive(Color::new(4.0, 4.0, 4.0, 1.0))
+            .set_rotation(Quat::from_rotation_z(0.4));
+        let mut camera = OrbitCamera3d::new(Vec3::new(0.0, 0.0, 6.0), Vec3::ZERO);
+        surface.set_background_color(WHITE);
+        surface
+            .render_chains(
+                Some(&mut scene),
+                None,
+                Some(&mut camera),
+                None,
+                None,
+                chain,
+                &mut [],
+            )
+            .await;
+        surface
+            .snap_image()
+            .pixels()
+            .filter(|p| p.0[1] < 64)
+            .count()
+    }
+
+    #[test]
+    fn sobel_outlines_a_cube_in_the_film_chain() {
+        on_gpu(64, 64, async |surface| {
+            let mut sobel = SobelEdgeHighlight::new(4.0);
+            let edges = dark_film_pixels(surface, &mut [&mut sobel]).await;
+            assert!(edges > 40, "edge pass on the film: {}", edges);
+        });
+    }
+
+    async fn sobel_outlines_the_cube_wherever_it_sits(surface: &mut OffscreenSurface) {
+        let mut gray = Grayscales::new();
+        let mut sobel = SobelEdgeHighlight::new(4.0);
+        let plain = dark_pixels(surface, &mut [&mut gray]).await;
+        let after = dark_pixels(surface, &mut [&mut gray, &mut sobel]).await;
+        let before = dark_pixels(surface, &mut [&mut sobel, &mut gray]).await;
+        assert!(plain < 4, "without the edge pass: {}", plain);
+        assert!(after > 40, "edge pass after grayscale: {}", after);
+        assert!(before > 40, "edge pass before grayscale: {}", before);
+    }
+
+    #[test]
+    fn sobel_outlines_a_cube_after_another_pass() {
+        on_gpu(64, 64, async |surface| {
+            sobel_outlines_the_cube_wherever_it_sits(surface).await
+        });
+    }
+
+    #[test]
+    fn sobel_outlines_a_multisampled_cube_after_another_pass() {
+        let setup = CanvasSetup {
+            samples: NumSamples::Four,
+            ..CanvasSetup::default()
+        };
+        on_gpu_with(setup, async |surface| {
+            sobel_outlines_the_cube_wherever_it_sits(surface).await
+        });
     }
 }
