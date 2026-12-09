@@ -52,7 +52,7 @@ fn tm_agx(color: vec3<f32>) -> vec3<f32> {
     v = (v - min_ev) / (max_ev - min_ev);
     v = tm_agx_contrast(v);
     v = outset * v;
-    v = pow(max(v, vec3<f32>(0.0)), vec3<f32>(2.2));
+    v = tm_srgb_decode(v);
     return v;
 }
 
@@ -85,8 +85,23 @@ fn tm_tony(hdr: vec3<f32>) -> vec3<f32> {
     return textureSampleLevel(tony_lut, tony_samp, uv, 0.0).rgb;
 }
 
-// Applies operator `op` to a LINEAR HDR color and gamma-encodes for the non-sRGB
-// output surface.
+// The sRGB transfer curve, the one a sampler decodes an `*Srgb` texture by, so
+// a texel the film is handed comes back out of it as the byte it held.
+fn tm_srgb_encode(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+// The inverse of `tm_srgb_encode`.
+fn tm_srgb_decode(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((max(c, vec3<f32>(0.0)) + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+// Applies operator `op` to a LINEAR HDR color and encodes it by the sRGB curve
+// for the non-sRGB output surface.
 fn apply_tonemap(hdr: vec3<f32>, op: u32) -> vec3<f32> {
     var c: vec3<f32>;
     if (op == 1u) {
@@ -102,5 +117,5 @@ fn apply_tonemap(hdr: vec3<f32>, op: u32) -> vec3<f32> {
     } else {
         c = clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0));
     }
-    return pow(c, vec3<f32>(1.0 / 2.2));
+    return tm_srgb_encode(c);
 }
