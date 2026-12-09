@@ -1,3 +1,143 @@
+# Unreleased
+
+## Breaking Changes
+
+- `Window::draw_ui` (and `OffscreenSurface::draw_ui`) takes an `FnMut` rather than an `FnOnce`, and
+  may run it more than once per frame: egui discards and re-runs a pass that only measured
+  something, so a closure that mutates state has to tolerate being replayed.
+- `PostProcessingContext` gained an `output_format` field, and the built-in effects now build their
+  pipelines per format. A custom effect that constructs the context itself, or that built one
+  pipeline against the surface format, has to follow; `FormatPipelines` does the caching.
+- `RenderContext2d` gained `screen` and `screen_generation` fields, and `OffscreenBuffers` a
+  `format` field.
+- The `serde` feature now also enables `wgpu/serde`, which `TextureSampling` needs to derive over
+  wgpu's own types.
+- `Projection::Orthographic` carries `{ height }`, the world units the view spans vertically.
+- `ReflectionProbe` has new fields (orientation, clip planes, capture layers), so a struct literal
+  needs `..Default::default()`. `Window::set_reflection_capture_layers` is removed: set
+  `capture_layers` on each probe.
+- `PROBE_WIDTH` and `PROBE_HEIGHT` are replaced by `DEFAULT_PROBE_SIZE`; the size is now set with
+  `Window::set_reflection_probe_size`.
+- `Light2dKind` has a `Directional` variant, and `InstanceData2d` a `uv` field (`UV_WHOLE_2D` draws
+  the whole texture).
+- `MIN_SEGMENT_RADIUS` is removed: the thinnest 2D GI segment occluder follows the field's pixel
+  size, so it holds at any world scale.
+- egui 0.37 and rfd 0.18.
+- `Context::write_buffer` goes through a staging belt: its copies are submitted with
+  `Context::submit`, so code that submits on the queue directly has to call that instead.
+- `text`, `egui-default-fonts`, `image-formats`, `webgl` and `tony-lut` are cargo features, on by
+  default; a build with `default-features = false` loses them.
+
+## New Features
+
+- `Window::render_chains` (and `OffscreenSurface::render_chains`) runs a second post-processing
+  chain on the HDR film, before bloom and the tonemap, so an effect works in linear light and what
+  it writes is what blooms. `PostProcessingContext::output_format` says which format an effect
+  draws into, and `FormatPipelines` keeps one pipeline per format, so the same effect can be handed
+  to either chain. Added the `film_chain` example.
+- `Material2d::reads_screen`: a 2D material can sample the frame drawn so far. The 2D pass is split
+  around each object that asks, with the film copied into `RenderContext2d::screen` first;
+  `screen_generation` changes when that copy is a new texture, so a bind group over it is rebuilt.
+  Added the `screen_read2d` example.
+- Per-vertex colours: `GpuMesh3d::set_colors` / `colors` / `has_colors`, which the default material
+  multiplies into its base colour and the glTF loader fills in from `COLOR_0`. A mesh that carries
+  none is unaffected and allocates no buffer. Added the `vertex_colors` example.
+- `TextureSampling`, with `TextureManager::add_image_sampled` and `Texture::sampled`, states a
+  texture's whole sampler at once: wrapping per axis, the magnification, minification and mip
+  filters, anisotropy, the colour space and premultiplied alpha. `TextureSampling::sane` drops what
+  the device would refuse rather than aborting the process, and `Texture::premultiplied` says which
+  blend mode the result wants.
+- Input-method text: `ImeEvent`, `Window::ime_events` and `Window::set_ime_allowed`. egui's text
+  fields consume the same events on their own.
+- `Window::safe_area` reports the display's insets in pixels, non-zero on iOS.
+- `kiss3d::window::take_launch_url` (iOS) returns the URL the app was opened from, once.
+- `Window::set_ui_retained` / `ui_retained` / `clear_ui` redraw the last egui pass on the frames
+  that build none, so a host can run its widgets only when something changed. Off by default: an
+  app that draws its UI conditionally expects a frame that draws none to show none.
+- egui's pointer shape is applied to the window, and a pass egui asks to discard (a new `Area`, a
+  `Grid`, a `Resize`) is re-run before the frame is shown rather than showing the gap.
+- `Canvas::set_cursor_icon` and `HdrPipeline::scene_texture`.
+- `Window::keyboard_height` reports how many pixels of the window the on-screen keyboard covers,
+  from the bottom. Non-zero on Android and iOS, so a mobile app can lift what the keyboard would
+  bury.
+- `Window::set_exclusive_fullscreen` takes the current monitor's largest video mode at its highest
+  refresh rate, and `set_maximized` / `is_maximized` join the existing `set_fullscreen` /
+  `is_fullscreen`.
+- `kiss3d::wgpu` re-exports the wgpu the crate itself was built against. The material traits are
+  written in wgpu types, so an implementor naming them through this cannot drift to another
+  version.
+- egui now hears punctuation, digits, the numpad, the function keys and the clipboard keys, not
+  only the letters and the navigation keys, so an app can bind a chord to any of them.
+- Phone text input: `Window::set_text_input` raises the on-screen keyboard for a `TextInput`
+  (kind, enter key, secret), through UIKit's `UITextInput` on iOS, the soft keyboard on Android
+  (`set_android_text_input`) and a hidden input on the web.
+- Screen readers: with the `egui` feature, egui's widgets reach VoiceOver, TalkBack and desktop
+  readers through accesskit; `Window::take_access_events` hands over the actions they request.
+- Window loop: `Window::wait_events` sleeps until an event arrives, `Window::waker` returns a
+  `Waker` another thread can wake it with, and `Window::wait_events_drawing` draws a frame each
+  time the size changes while a macOS edge drag holds the loop. Focus, visibility,
+  suspend/resume, low memory, theme and scale changes, every W3C key and the Back/Forward mouse
+  buttons arrive as events. Window changes (size, fullscreen, maximize) run inside a turn of
+  winit's loop, so their resize is not lost.
+- egui: `set_ui_zoom` / `ui_zoom` and `text_scale`, and opt-in retained shapes.
+- 2D: sprites batch into one draw with a texture rectangle per instance, and `nine_slice_mesh`
+  builds a stretchable panel. Up to `MAX_LIGHTS_2D` (64) lights, including directional ones. 2D
+  GI takes segment occluders (`set_segment_occluders`, `GiSegmentOccluder2d`) and a resolution
+  scale.
+- Post-processing: every pass is handed the scene depth; bloom and auto-exposure are optional and
+  built the first time they are used; `HdrPipeline::set_tony_lut` swaps the tonemap LUT.
+- Shadows: `Window::set_shadow_cascades`, `set_shadow_depth_bias`, `set_shadow_raster_bias`, a
+  view budget (`DEFAULT_SHADOW_VIEWS`), and casters whose material discards pixels cast shaped
+  shadows.
+- Cameras and probes: stereo eyes render into their own halves and keep render layers;
+  reflectors take a resolution scale and render layers.
+- Lighting: `Window::set_sky_lighting_image` / `set_sky_lighting_intensity`,
+  `Window::set_cluster_grid` and `set_max_lights_per_cluster`.
+- Per object: `set_depth_test`, `set_receives_shadows`, translucent instances, and morph weights
+  on any mesh (up to `MAX_MORPH_TARGETS`).
+- Built-in shaders are linked at build time (`wesl` is now a build dependency only) and validate
+  on GLES.
+
+## Bug Fixes
+
+- Window: the first frame's wait for a presentable surface waits for the window's events (up to 16 ms a turn) instead of sleeping and polling between attempts.
+- Web: the first frame no longer goes to a 1×1 surface. Winit reports the canvas 0×0 until its
+  `ResizeObserver` runs, which a browser does only when it next paints the page, so the surface was
+  configured at 1×1 and the first frame drawn there; `measured_size` reads the canvas's own layout
+  (`client_width` × scale factor) while winit still says 0×0, at open and in the event pump.
+- Web: a pass that egui discards and reruns within a frame is given the screen rect again. egui's
+  `RawInput::take` leaves none for the rerun, and that pass laid out on egui's 10000 by 10000
+  placeholder viewport, so the frame after a font install drew nothing it could show.
+- On the web, the surface is presented opaque wherever the platform offers it: a WebGPU canvas
+  lists premultiplied alpha first, and the page showed through every pixel left at alpha 0.
+- A canvas the page supplies keeps the layout and the scrolling the page gave it; only a canvas
+  kiss3d had to create still sizes the document around itself.
+- egui reads an event's own modifiers rather than the polled key states, so a chord tapped and
+  released inside one frame is no longer seen unmodified. ⌘ is the command modifier on an Apple
+  platform reached through a browser too, not only on native macOS.
+- On the web on macOS, a key pressed while ⌘ is held is released when ⌘ is, rather than staying
+  pressed for good: macOS sends no keyup of its own for it.
+- A render target reused at another colour format is remade rather than only resized.
+- Auto-exposure meters what the film-stage chain wrote, not the film it started from.
+- On macOS a window that is zoomed or resized by an edge drag redraws at its new size instead of
+  stretching the last frame until the mouse comes up.
+- 2D backface culling honours the object's flag, and defaults to off; the rectangle and tilemap
+  wind counter-clockwise like the other shapes.
+- 2D GI in a world of large units lights the ground beside an emitter.
+- A stereo camera's eyes converge at the distance `look_at` was given.
+- The film's last step uses the sRGB curve rather than a 2.2 power, which brightens the darkest
+  tones slightly.
+- On Android, `safe_area` no longer counts the keyboard as an inset.
+
+## Performance
+
+- The screenshot read-back texture is built on the first capture instead of with every window, and
+  a resize drops it rather than rebuilding one nothing has asked for.
+- The film-stage render targets are allocated on the first frame a film chain is passed, so a run
+  that never passes one costs nothing.
+- Buffer writes reuse staging buffers instead of allocating each time.
+- A frame that draws nothing skips the film.
+
 # v0.47.0
 
 ## Breaking Changes
