@@ -45,7 +45,7 @@ pub enum Blend2d {
 impl Blend2d {
     /// The wgpu blend state realizing this mode for a straight-(non-premultiplied)
     /// color target, or `None` for [`Blend2d::Opaque`] (blending disabled).
-    pub(crate) fn blend_state(self) -> Option<wgpu::BlendState> {
+    pub fn blend_state(self) -> Option<wgpu::BlendState> {
         use wgpu::{BlendComponent, BlendFactor, BlendOperation, BlendState};
         let alpha_over = BlendComponent {
             src_factor: BlendFactor::One,
@@ -158,7 +158,8 @@ impl ObjectData2d {
         self.draw_surface
     }
 
-    /// Whether this object uses backface culling or not.
+    /// Whether this object's surface skips its back faces. Defaults to `false`;
+    /// see [`Object2d::enable_backface_culling`].
     #[inline]
     pub fn backface_culling_enabled(&self) -> bool {
         self.cull
@@ -207,6 +208,7 @@ impl ObjectData2d {
 ///     lines_width: Some(2.0),  // 2px wireframe
 ///     points_color: Some([1.0, 1.0, 0.0, 1.0]),  // Yellow points
 ///     points_size: Some(5.0),  // 5px points
+///     uv: [0.0, 0.0, 1.0, 1.0],  // the whole image
 /// };
 /// ```
 pub struct InstanceData2d {
@@ -224,6 +226,10 @@ pub struct InstanceData2d {
     pub points_color: Option<[f32; 4]>,
     /// The point size in pixels for this instance. None = use object's point size.
     pub points_size: Option<f32>,
+    /// The rectangle of the texture this instance draws, as `[min_x, min_y,
+    /// max_x, max_y]` of the mesh's own UVs. `[0, 0, 1, 1]` draws them
+    /// unchanged, and a flip is a swapped pair.
+    pub uv: [f32; 4],
 }
 
 impl Default for InstanceData2d {
@@ -236,9 +242,13 @@ impl Default for InstanceData2d {
             lines_width: None,  // Use object's wireframe width
             points_color: None, // Use object's point color
             points_size: None,  // Use object's point size
+            uv: UV_WHOLE_2D,
         }
     }
 }
+
+/// The instance UV rectangle that draws the mesh's own coordinates.
+pub const UV_WHOLE_2D: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 /// Sentinel value for lines_width indicating "use object's value".
 pub const LINES_WIDTH_USE_OBJECT_2D: f32 = -1.0;
@@ -283,6 +293,10 @@ pub struct InstancesBuffer2d {
     pub points_colors: GPUVec<[f32; 4]>,
     /// GPU buffer of instance point sizes. Negative means use object's size.
     pub points_sizes: GPUVec<f32>,
+    /// GPU buffer of instance texture rectangles, `[min_x, min_y, max_x,
+    /// max_y]`. Lets one mesh serve a whole sheet: every instance picks its
+    /// own frame, so sprites on one image draw in one call.
+    pub uvs: GPUVec<[f32; 4]>,
 }
 
 impl Default for InstancesBuffer2d {
@@ -320,6 +334,11 @@ impl Default for InstancesBuffer2d {
             ),
             points_sizes: GPUVec::new(
                 vec![POINTS_SIZE_USE_OBJECT_2D], // Use object's point size by default
+                BufferType::Array,
+                AllocationType::StreamDraw,
+            ),
+            uvs: GPUVec::new(
+                vec![UV_WHOLE_2D],
                 BufferType::Array,
                 AllocationType::StreamDraw,
             ),
@@ -382,7 +401,7 @@ impl Object2d {
             lines_use_perspective: true,
             points_use_perspective: true,
             draw_surface: true,
-            cull: true,
+            cull: false,
             blend: Blend2d::default(),
             normal_map: None,
             lit_params: None,
@@ -498,6 +517,13 @@ impl Object2d {
             .data_mut()
             .take()
             .unwrap_or_default();
+        let mut uv_data: Vec<_> = self
+            .instances
+            .borrow_mut()
+            .uvs
+            .data_mut()
+            .take()
+            .unwrap_or_default();
 
         pos_data.clear();
         col_data.clear();
@@ -506,6 +532,7 @@ impl Object2d {
         lines_width_data.clear();
         points_col_data.clear();
         points_size_data.clear();
+        uv_data.clear();
 
         pos_data.extend(instances.iter().map(|i| i.position));
         col_data.extend(instances.iter().map(|i| i.color));
@@ -541,7 +568,10 @@ impl Object2d {
         *self.instances.borrow_mut().lines_colors.data_mut() = Some(lines_col_data);
         *self.instances.borrow_mut().lines_widths.data_mut() = Some(lines_width_data);
         *self.instances.borrow_mut().points_colors.data_mut() = Some(points_col_data);
+        uv_data.extend(instances.iter().map(|i| i.uv));
+
         *self.instances.borrow_mut().points_sizes.data_mut() = Some(points_size_data);
+        *self.instances.borrow_mut().uvs.data_mut() = Some(uv_data);
     }
 
     /// Prepares this object's per-instance buffers to be written directly by a
@@ -559,6 +589,11 @@ impl Object2d {
         let colors = inst.colors.prepare_gpu_writable(count).clone();
         // Two Vec2 columns (a Mat2) per instance.
         let deformations = inst.deformations.prepare_gpu_writable(count * 2).clone();
+        // The draw binds one texture rectangle per instance; a compute shader
+        // writes none, so each draws the whole texture.
+        if inst.uvs.len() != count {
+            *inst.uvs.data_mut() = Some(vec![UV_WHOLE_2D; count]);
+        }
         InstanceComputeBuffers2d {
             positions,
             colors,
@@ -578,7 +613,10 @@ impl Object2d {
         &mut self.data
     }
 
-    /// Enables or disables backface culling for this object.
+    /// Enables or disables backface culling for this object's surface. A front
+    /// face winds counter-clockwise on screen, as every built-in shape does under
+    /// a y-up camera; a mirroring scale or a y-down camera turns its back to the
+    /// viewer. Defaults to `false`: both faces draw, as a flipped sprite needs.
     #[inline]
     pub fn enable_backface_culling(&mut self, active: bool) {
         self.data.cull = active;
@@ -852,5 +890,64 @@ impl Object2d {
     #[inline]
     pub fn set_texture(&mut self, texture: Arc<Texture>) {
         self.data.texture = texture
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::camera::{CoordinateSystem2d, FixedView2d};
+    use crate::color::Color;
+    use crate::light2d::Light2dManager;
+    use crate::scene::{Border, SceneNode2d, SpriteSheet, Tilemap};
+    use crate::test_gpu::{luma_at, on_gpu};
+    use glamx::Vec2;
+
+    #[test]
+    fn culling_drops_only_a_mirrored_2d_surface() {
+        on_gpu(64, 64, async |surface| {
+            Light2dManager::get_global_manager(|m| m.set_ambient(Color::new(1.0, 1.0, 1.0, 1.0)));
+            let mut camera = FixedView2d::new(CoordinateSystem2d::default(), false);
+            let mut scene = SceneNode2d::empty();
+            let mut shapes = [
+                scene.add_rectangle(40.0, 40.0),
+                scene.add_lit_sprite(40.0, 40.0),
+                scene.add_nine_slice(
+                    Vec2::new(40.0, 40.0),
+                    Border::uniform(8.0),
+                    Border::uniform(0.25),
+                ),
+                scene.add_circle(20.0),
+                {
+                    let mut map = Tilemap::new(1, 1, Vec2::new(40.0, 40.0), SpriteSheet::new(1, 1));
+                    map.set_tile(0, 0, 0);
+                    let node = map.node();
+                    scene.add_child(node.clone());
+                    node
+                },
+            ];
+            for shape in &mut shapes {
+                shape.set_visible(false);
+            }
+            for shape in &mut shapes {
+                shape.set_visible(true);
+                let scale = shape.local_scale();
+                assert!(!shape.data().get_object().data().backface_culling_enabled());
+                surface.render_2d(&mut scene, &mut camera).await;
+                assert!(luma_at(surface, 32, 32) > 0.5);
+
+                shape.enable_backface_culling(true);
+                surface.render_2d(&mut scene, &mut camera).await;
+                assert!(luma_at(surface, 32, 32) > 0.5);
+
+                shape.set_local_scale(-scale.x, scale.y);
+                surface.render_2d(&mut scene, &mut camera).await;
+                assert!(luma_at(surface, 32, 32) < 0.1);
+
+                shape.enable_backface_culling(false);
+                surface.render_2d(&mut scene, &mut camera).await;
+                assert!(luma_at(surface, 32, 32) > 0.5);
+                shape.set_visible(false);
+            }
+        });
     }
 }

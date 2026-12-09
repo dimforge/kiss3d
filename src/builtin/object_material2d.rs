@@ -46,21 +46,13 @@ impl ShaderFeatures2d {
     }
 }
 
-/// Compiles `object2d.wgsl` to specialized WGSL for `features` via WESL conditional
-/// translation; dead-code elimination then strips the unused paths and bindings.
-fn compile_object2d_wgsl(features: ShaderFeatures2d) -> String {
+/// The `object2d.wgsl` variant `build.rs` linked for `features`.
+fn compile_object2d_wgsl(features: ShaderFeatures2d) -> &'static str {
     let feats: Vec<(&str, bool)> = ShaderFeatures2d::TABLE
         .iter()
         .map(|(name, bit)| (*name, features.has(*bit)))
         .collect();
-    crate::builtin::compile_wesl(
-        &[
-            ("package::object2d", include_str!("object2d.wgsl")),
-            ("package::common", crate::builtin::COMMON_WESL),
-        ],
-        "package::object2d",
-        &feats,
-    )
+    crate::builtin::linked("package::object2d", &feats)
 }
 
 /// Frame-level uniforms (view, projection) for 2D rendering.
@@ -355,8 +347,9 @@ pub struct ObjectMaterial2d {
     surface_pipeline_layout: wgpu::PipelineLayout,
     /// Specialized surface shader modules, compiled lazily and cached per feature mask.
     surface_shaders: RefCell<HashMap<ShaderFeatures2d, Rc<wgpu::ShaderModule>>>,
-    /// Specialized surface pipelines, keyed by `(blend mode, features, sample count)`.
-    surface_pipelines: RefCell<HashMap<(Blend2d, ShaderFeatures2d, u32), Rc<wgpu::RenderPipeline>>>,
+    /// Specialized surface pipelines, keyed by `(blend mode, features, sample count, cull)`.
+    surface_pipelines:
+        RefCell<HashMap<(Blend2d, ShaderFeatures2d, u32, bool), Rc<wgpu::RenderPipeline>>>,
     /// The global default (white) texture; an object still using it gets the
     /// untextured shader variant.
     default_texture: Arc<Texture>,
@@ -524,10 +517,7 @@ impl ObjectMaterial2d {
         // Load wireframe shader
         let wireframe_shader = ctxt.create_shader_module(
             Some("planar_wireframe_shader"),
-            &crate::builtin::compile_shader_with_common(
-                "package::wireframe_polyline2d",
-                include_str!("wireframe_polyline2d.wgsl"),
-            ),
+            crate::builtin::linked("package::wireframe_polyline2d", &[]),
         );
 
         // Wireframe pipeline, built lazily per MSAA sample count.
@@ -688,10 +678,7 @@ impl ObjectMaterial2d {
         // Load points shader
         let points_shader = ctxt.create_shader_module(
             Some("planar_points_shader"),
-            &crate::builtin::compile_shader_with_common(
-                "package::wireframe_points2d",
-                include_str!("wireframe_points2d.wgsl"),
-            ),
+            crate::builtin::linked("package::wireframe_points2d", &[]),
         );
 
         // Points pipeline, built lazily per MSAA sample count.
@@ -863,22 +850,23 @@ impl ObjectMaterial2d {
         }
         let wgsl = compile_object2d_wgsl(features);
         let module =
-            Rc::new(Context::get().create_shader_module(Some("planar_material_shader"), &wgsl));
+            Rc::new(Context::get().create_shader_module(Some("planar_material_shader"), wgsl));
         self.surface_shaders
             .borrow_mut()
             .insert(features, module.clone());
         module
     }
 
-    /// Returns the surface pipeline for `(blend, features, sample_count)`, building and
-    /// caching it on first use. All variants share `surface_pipeline_layout`.
+    /// Returns the surface pipeline for `(blend, features, sample_count, cull)`, building
+    /// and caching it on first use. All variants share `surface_pipeline_layout`.
     fn surface_pipeline(
         &self,
         blend: Blend2d,
         features: ShaderFeatures2d,
         sample_count: u32,
+        cull: bool,
     ) -> Rc<wgpu::RenderPipeline> {
-        let key = (blend, features, sample_count);
+        let key = (blend, features, sample_count, cull);
         if let Some(p) = self.surface_pipelines.borrow().get(&key) {
             return p.clone();
         }
@@ -948,6 +936,16 @@ impl ObjectMaterial2d {
                         },
                     ],
                 }),
+                // Buffer 5: Instance texture rectangles ([f32; 4])
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<[f32; 4]>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &[wgpu::VertexAttribute {
+                        offset: 0,
+                        shader_location: 6, // inst_uv
+                        format: wgpu::VertexFormat::Float32x4,
+                    }],
+                }),
             ];
 
             let pipeline = Rc::new(
@@ -974,7 +972,7 @@ impl ObjectMaterial2d {
                         topology: wgpu::PrimitiveTopology::TriangleList,
                         strip_index_format: None,
                         front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: None, // 2D objects typically don't need culling
+                        cull_mode: cull.then_some(wgpu::Face::Back),
                         polygon_mode: wgpu::PolygonMode::Fill,
                         unclipped_depth: false,
                         conservative: false,
@@ -1466,6 +1464,7 @@ impl Material2d for ObjectMaterial2d {
         instances.lines_widths.load_to_gpu();
         instances.points_colors.load_to_gpu();
         instances.points_sizes.load_to_gpu();
+        instances.uvs.load_to_gpu();
 
         // Ensure mesh buffers are on GPU
         mesh.load_to_gpu();
@@ -1492,6 +1491,10 @@ impl Material2d for ObjectMaterial2d {
             None => return,
         };
         let inst_points_colors_buf = match instances.points_colors.buffer() {
+            Some(b) => b,
+            None => return,
+        };
+        let inst_uvs_buf = match instances.uvs.buffer() {
             Some(b) => b,
             None => return,
         };
@@ -1534,7 +1537,12 @@ impl Material2d for ObjectMaterial2d {
             // get the untextured variant (no texture sample), the rest the textured one.
             let textured = !Arc::ptr_eq(data.texture(), &self.default_texture);
             let features = ShaderFeatures2d::default().with(ShaderFeatures2d::TEXTURED, textured);
-            let pipeline = self.surface_pipeline(data.blend(), features, context.sample_count);
+            let pipeline = self.surface_pipeline(
+                data.blend(),
+                features,
+                context.sample_count,
+                data.backface_culling_enabled(),
+            );
             render_pass.set_pipeline(&pipeline);
             render_pass.set_bind_group(0, &self.frame_bind_group, &[]);
             // Use dynamic offset for object uniforms!
@@ -1549,6 +1557,7 @@ impl Material2d for ObjectMaterial2d {
             render_pass.set_vertex_buffer(2, inst_positions_buf.slice(..));
             render_pass.set_vertex_buffer(3, inst_colors_buf.slice(..));
             render_pass.set_vertex_buffer(4, inst_deformations_buf.slice(..));
+            render_pass.set_vertex_buffer(5, inst_uvs_buf.slice(..));
 
             render_pass.set_index_buffer(faces_buf.slice(..), VERTEX_INDEX_FORMAT);
 
