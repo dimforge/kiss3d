@@ -1,11 +1,15 @@
 //! Unified wgpu-based canvas for both native and web platforms.
 
+#[cfg(any(target_os = "android", test))]
+use std::cell::Cell;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 use crate::context::Context;
 use crate::event::{Action, Key, Modifiers, MouseButton, TouchAction, WindowEvent};
+use crate::window::access::{self, Access};
 use crate::window::canvas::CanvasSetup;
 use image::{GenericImage, Pixel};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
@@ -87,6 +91,255 @@ thread_local! {
     static EVENT_LOOP: RefCell<Option<EventLoop<()>>> = const { RefCell::new(None) };
 }
 
+/// Ends a [`WgpuCanvas::wait_events`] from any thread.
+#[derive(Clone, Debug)]
+pub struct Waker(
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    winit::event_loop::EventLoopProxy<()>,
+);
+
+impl Waker {
+    /// Wake the waiting loop; harmless once it has gone.
+    pub fn wake(&self) {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        let _ = self.0.send_event(());
+    }
+}
+
+/// What ends a wait on the loop kiss3d pumps, if it pumps one here.
+pub(crate) fn loop_waker() -> Option<Waker> {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    {
+        EVENT_LOOP.with(|cell| {
+            let event_loop = cell.try_borrow().ok()?;
+            event_loop.as_ref().map(|el| Waker(el.create_proxy()))
+        })
+    }
+    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+    {
+        None
+    }
+}
+
+/// Runs `with` on the loop's `ActiveEventLoop`, which exists only inside a
+/// callback: one pump, whose window events go where every other pump's do.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) fn with_active_loop<T>(with: impl FnOnce(&ActiveEventLoop) -> T) -> T {
+    EVENT_LOOP.with(|cell| {
+        let mut event_loop = cell.borrow_mut();
+        let event_loop = event_loop
+            .as_mut()
+            .expect("a window has just been made on this loop");
+        one_turn(event_loop, with)
+    })
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+thread_local! {
+    /// A [`Waker`] fired during a turn [`with_active_loop`] took: the next
+    /// pump answers at once rather than sleeping past it.
+    static WOKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Raw mouse motion a pump heard, summed until the next drain.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+fn note_raw_motion(event: winit::event::DeviceEvent) {
+    if let winit::event::DeviceEvent::MouseMotion { delta } = event {
+        RAW_MOTION.with(|motion| {
+            let (x, y) = motion.get();
+            motion.set((x + delta.0, y + delta.1));
+        });
+    }
+}
+
+/// [`with_active_loop`] on a loop already in hand.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn one_turn<T>(event_loop: &mut EventLoop<()>, with: impl FnOnce(&ActiveEventLoop) -> T) -> T {
+    use winit::platform::pump_events::EventLoopExtPumpEvents;
+
+    struct OneTurn<Asked, T> {
+        asked: Option<Asked>,
+        answer: Option<T>,
+    }
+
+    impl<Asked: FnOnce(&ActiveEventLoop) -> T, T> ApplicationHandler for OneTurn<Asked, T> {
+        fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: winit::event::StartCause) {
+            if let Some(asked) = self.asked.take() {
+                self.answer = Some(asked(event_loop));
+            }
+        }
+
+        fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
+
+        fn window_event(
+            &mut self,
+            _event_loop: &ActiveEventLoop,
+            window_id: winit::window::WindowId,
+            event: WinitWindowEvent,
+        ) {
+            collect_window_event(window_id, event);
+        }
+
+        fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+            WOKEN.with(|woken| woken.set(true));
+        }
+
+        fn device_event(
+            &mut self,
+            _event_loop: &ActiveEventLoop,
+            _device_id: winit::event::DeviceId,
+            event: winit::event::DeviceEvent,
+        ) {
+            note_raw_motion(event);
+        }
+    }
+
+    let mut turn = OneTurn {
+        asked: Some(with),
+        answer: None,
+    };
+    loop {
+        let _ = event_loop.pump_app_events(Some(std::time::Duration::ZERO), &mut turn);
+        if let Some(answer) = turn.answer.take() {
+            return answer;
+        }
+    }
+}
+
+/// One pump of the loop kiss3d owns, waiting up to `timeout`: what it hears
+/// goes where every pump's does, and `resized` runs each time a window
+/// changes size meanwhile. Answers whether anything arrived. A pump asked for
+/// by a frame `resized` draws, inside this one, does nothing.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+pub(crate) fn pump_loop(timeout: Option<std::time::Duration>, resized: &mut dyn FnMut()) -> bool {
+    use winit::platform::pump_events::EventLoopExtPumpEvents;
+
+    struct EventCollector<'a> {
+        arrived: bool,
+        resized: &'a mut dyn FnMut(),
+    }
+
+    impl ApplicationHandler for EventCollector<'_> {
+        fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
+            // Only Android acts on these: its surface dies with the
+            // activity. Desktop delivers a Resumed at startup and
+            // nothing on minimize, so there is nothing to do there.
+            #[cfg(target_os = "android")]
+            LIFECYCLE_EVENTS.with(|events| {
+                events.borrow_mut().push(LifecycleEvent::Resumed);
+            });
+        }
+
+        #[cfg(target_os = "android")]
+        fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
+            LIFECYCLE_EVENTS.with(|events| {
+                events.borrow_mut().push(LifecycleEvent::Suspended);
+            });
+        }
+
+        fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+            push_lifecycle(LifecycleEvent::LowMemory);
+        }
+
+        fn window_event(
+            &mut self,
+            _event_loop: &ActiveEventLoop,
+            window_id: winit::window::WindowId,
+            event: WinitWindowEvent,
+        ) {
+            self.arrived = true;
+            let resized = matches!(event, WinitWindowEvent::Resized(_));
+            collect_window_event(window_id, event);
+            // AppKit and Windows hold the pump through a drag on the window's
+            // edge until the button comes up: a frame drawn from here is the
+            // only one until then.
+            if resized {
+                log::debug!("the window resized inside a pump");
+                (self.resized)();
+            }
+        }
+
+        fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+            self.arrived = true;
+        }
+
+        fn device_event(
+            &mut self,
+            _event_loop: &ActiveEventLoop,
+            _device_id: winit::event::DeviceId,
+            event: winit::event::DeviceEvent,
+        ) {
+            note_raw_motion(event);
+        }
+    }
+
+    let pumped = EVENT_LOOP.with(|cell| {
+        let mut event_loop = cell.try_borrow_mut().ok()?;
+        let event_loop = event_loop.as_mut()?;
+        let mut collector = EventCollector {
+            arrived: false,
+            resized,
+        };
+        let _ = event_loop.pump_app_events(timeout, &mut collector);
+        Some(collector.arrived)
+    });
+    pumped.unwrap_or(false)
+}
+
+/// `attrs` asking for no more than `monitor` holds. A window that does not fit
+/// opens maximized, so the system sizes it to the screen less its own bars,
+/// which winit cannot tell, and restores to the most the monitor holds.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn fit_to_monitor(
+    attrs: WindowAttributes,
+    monitor: Option<winit::monitor::MonitorHandle>,
+) -> WindowAttributes {
+    let (Some(monitor), Some(asked)) = (monitor, attrs.inner_size) else {
+        return attrs;
+    };
+    let scale = monitor.scale_factor();
+    match held_size(asked.to_logical(scale), monitor.size().to_logical(scale)) {
+        Some(held) => attrs.with_inner_size(held).with_maximized(true),
+        None => attrs,
+    }
+}
+
+/// The size a window asking for `asked` restores to on a monitor of `room`,
+/// or `None` when it fits as asked.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn held_size(
+    asked: winit::dpi::LogicalSize<f64>,
+    room: winit::dpi::LogicalSize<f64>,
+) -> Option<winit::dpi::LogicalSize<f64>> {
+    let empty = room.width <= 0.0 || room.height <= 0.0;
+    if empty || (asked.width <= room.width && asked.height <= room.height) {
+        return None;
+    }
+    Some(winit::dpi::LogicalSize::new(
+        asked.width.min(room.width),
+        asked.height.min(room.height),
+    ))
+}
+
+/// The monitor a new window opens on: the primary one, or where a system
+/// names none (Wayland), the smallest, which the window then fits anywhere.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn opening_monitor(event_loop: &ActiveEventLoop) -> Option<winit::monitor::MonitorHandle> {
+    event_loop.primary_monitor().or_else(|| {
+        event_loop.available_monitors().min_by_key(|monitor| {
+            let size = monitor.size();
+            u64::from(size.width) * u64::from(size.height)
+        })
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    // Raw mouse motion heard since the last drain: what a held cursor moves by,
+    // since its position stops at the window's edge or does not move at all.
+    static RAW_MOTION: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     // Shared event storage for multi-window support. Events are stored per window_id
@@ -97,6 +350,43 @@ thread_local! {
     // is Copy and a PathBuf is not. Drained by `take_dropped_files`.
     static DROPPED_FILES: RefCell<Vec<(winit::window::WindowId, std::path::PathBuf)>> =
         const { RefCell::new(Vec::new()) };
+    /// Composed text per window, drained by `take_ime_events` like dropped files.
+    static IME_EVENTS: RefCell<Vec<(winit::window::WindowId, crate::event::ImeEvent)>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// What the platform's own text input reported (iOS's text view, the
+    /// web's hidden input, a host's Android view), until `poll_events` feeds
+    /// it to the window as typing. The keyboard is the process's, so this is
+    /// not kept per window.
+    static TYPED: RefCell<Vec<crate::event::Typed>> = const { RefCell::new(Vec::new()) };
+    /// The compositions among it, handed out by `take_ime_events` beside
+    /// winit's.
+    static TYPED_IME: RefCell<Vec<crate::event::ImeEvent>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Queue text a platform's own input produced for the next `poll_events`.
+pub(crate) fn push_typed(typed: crate::event::Typed) {
+    TYPED.with(|queue| queue.borrow_mut().push(typed));
+}
+
+#[cfg(target_os = "android")]
+thread_local! {
+    /// What shows Android's keyboard in place of NativeActivity's own, where
+    /// a host brings a text view of its own (see [`set_android_text_input`]).
+    static ANDROID_TEXT_INPUT: Cell<Option<fn(Option<crate::event::TextInput>)>> =
+        const { Cell::new(None) };
+}
+
+/// Have `show` raise and put away Android's keyboard instead of
+/// NativeActivity, which takes no text but key events: a host with a view
+/// that adopts an `InputConnection` composes, corrects and fills in, and
+/// feeds what it hears back through
+/// [`Window::push_typed`](crate::window::Window::push_typed).
+#[cfg(target_os = "android")]
+pub fn set_android_text_input(show: fn(Option<crate::event::TextInput>)) {
+    ANDROID_TEXT_INPUT.with(|cell| cell.set(Some(show)));
 }
 
 // Android lifecycle plumbing. winit can only build an EventLoop from the
@@ -109,14 +399,80 @@ thread_local! {
 thread_local! {
     static ANDROID_APP: RefCell<Option<winit::platform::android::activity::AndroidApp>> =
         const { RefCell::new(None) };
+}
+
+/// The activity handle the loop was started with, on the loop's thread.
+#[cfg(all(target_os = "android", feature = "egui"))]
+pub(crate) fn android_app() -> Option<winit::platform::android::activity::AndroidApp> {
+    ANDROID_APP.with(|cell| cell.borrow().clone())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
     static LIFECYCLE_EVENTS: RefCell<Vec<LifecycleEvent>> = const { RefCell::new(Vec::new()) };
 }
 
-#[cfg(target_os = "android")]
+/// What the application, rather than a window, was told, kept until
+/// `poll_events` hands it on.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios")), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
-enum LifecycleEvent {
+pub(crate) enum LifecycleEvent {
     Resumed,
     Suspended,
+    LowMemory,
+}
+
+/// Queue an application event for the next `poll_events`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn push_lifecycle(event: LifecycleEvent) {
+    LIFECYCLE_EVENTS.with(|events| events.borrow_mut().push(event));
+}
+
+#[cfg(any(target_os = "android", test))]
+thread_local! {
+    // The least NativeActivity's content rect has left uncovered at each
+    // window height seen: the navigation bar, where the system draws one over
+    // the window. Kept per height, since a rotation moves the bar, and the
+    // height seen last first.
+    static ANDROID_RESTING: RefCell<Vec<(i32, i32)>> = const { RefCell::new(Vec::new()) };
+    // Whether the keyboard was last asked to show.
+    static KEYBOARD_ASKED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Window heights whose bar is remembered: both ways up, each in a split screen.
+#[cfg(any(target_os = "android", test))]
+const ANDROID_HEIGHTS: usize = 4;
+
+/// How far a browser's line of wheel scrolling (`DOM_DELTA_LINE`, Firefox's
+/// mouse wheel) moves, in CSS pixels: its default line height.
+#[cfg(target_arch = "wasm32")]
+const WEB_LINE_PIXELS: f64 = 16.0;
+
+/// The keyboard's share of what the content rect leaves uncovered.
+///
+/// NativeActivity reports one rect for everything the system covers, keyboard
+/// and navigation bar alike. The bar's share is the smallest cover seen at
+/// this height, so what is left above it is the keyboard. A height first seen
+/// with the keyboard asked for, as a rotation while typing is, borrows the
+/// bar's share from the height before it rather than calling it all bar.
+#[cfg(any(target_os = "android", test))]
+fn android_keyboard(height: i32, covered: i32) -> f32 {
+    let asked = KEYBOARD_ASKED.with(Cell::get);
+    ANDROID_RESTING.with(|resting| {
+        let mut resting = resting.borrow_mut();
+        let least = match resting.iter().position(|(at, _)| *at == height) {
+            Some(index) => {
+                let (_, least) = resting.remove(index);
+                least.min(covered)
+            }
+            None if asked => resting.first().map_or(0, |(_, least)| *least).min(covered),
+            None => covered,
+        };
+        resting.insert(0, (height, least));
+        resting.truncate(ANDROID_HEIGHTS);
+        (covered - least).max(0) as f32
+    })
 }
 
 /// Stores the `AndroidApp` handle that `android_main` received, so opening a
@@ -137,7 +493,10 @@ enum PendingEvent {
     KeyState(Key, Action),
     CursorPos(f64, f64),
     Modifiers(ModifiersState),
-    Resize { width: u32, height: u32 },
+    /// The window changed size. The drain asks the window how big it is:
+    /// winit's own figure can be stale, as one taken before a window was shown
+    /// arrives after AppKit shrank it to fit the screen.
+    Resize,
 }
 
 /// Translates one winit window event into the shared pending-event storage,
@@ -149,25 +508,17 @@ enum PendingEvent {
 /// when the batch is drained.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn collect_window_event(window_id: winit::window::WindowId, event: WinitWindowEvent) {
+    access::window_event(window_id, &event);
     let pending_events: Vec<PendingEvent> = match event {
         WinitWindowEvent::CloseRequested => {
             vec![PendingEvent::WindowEvent(WindowEvent::Close)]
         }
-        WinitWindowEvent::Resized(physical_size) => {
-            if physical_size.width > 0 && physical_size.height > 0 {
-                vec![
-                    PendingEvent::Resize {
-                        width: physical_size.width,
-                        height: physical_size.height,
-                    },
-                    PendingEvent::WindowEvent(WindowEvent::FramebufferSize(
-                        physical_size.width,
-                        physical_size.height,
-                    )),
-                ]
-            } else {
-                vec![]
-            }
+        WinitWindowEvent::Resized(_) => vec![PendingEvent::Resize],
+        WinitWindowEvent::CursorEntered { .. } => {
+            vec![PendingEvent::WindowEvent(WindowEvent::CursorEnter(true))]
+        }
+        WinitWindowEvent::CursorLeft { .. } => {
+            vec![PendingEvent::WindowEvent(WindowEvent::CursorEnter(false))]
         }
         WinitWindowEvent::CursorMoved { position, .. } => {
             vec![
@@ -206,27 +557,52 @@ pub(crate) fn collect_window_event(window_id: winit::window::WindowId, event: Wi
                 Modifiers::empty(),
             ))]
         }
-        WinitWindowEvent::MouseWheel { delta, .. } => {
+        WinitWindowEvent::MouseWheel { delta, phase, .. } => {
             let (x, y) = match delta {
                 MouseScrollDelta::LineDelta(dx, dy) => (dx as f64 * 10.0, dy as f64 * 10.0),
                 MouseScrollDelta::PixelDelta(delta) => (delta.x, delta.y),
             };
-            vec![PendingEvent::WindowEvent(WindowEvent::Scroll(
-                x,
-                y,
-                Modifiers::empty(),
-            ))]
+            let scroll = PendingEvent::WindowEvent(WindowEvent::Scroll(x, y, Modifiers::empty()));
+            let gesture = |action| PendingEvent::WindowEvent(WindowEvent::ScrollPhase(action));
+            match phase {
+                TouchPhase::Started => vec![gesture(TouchAction::Start), scroll],
+                TouchPhase::Moved => vec![scroll],
+                TouchPhase::Ended => vec![scroll, gesture(TouchAction::End)],
+                TouchPhase::Cancelled => vec![scroll, gesture(TouchAction::Cancel)],
+            }
         }
         WinitWindowEvent::KeyboardInput { event, .. } => {
             let action = translate_action(event.state);
-            let key = translate_key(event.physical_key);
+            let key = pressed_key(event.physical_key, &event.logical_key);
             translate_keyboard_input(key, action, &event.logical_key, event.text.as_deref())
         }
         WinitWindowEvent::ModifiersChanged(new_modifiers) => {
             vec![PendingEvent::Modifiers(new_modifiers.state())]
         }
+        WinitWindowEvent::Focused(focused) => {
+            vec![PendingEvent::WindowEvent(WindowEvent::Focus(focused))]
+        }
+        // Minimised, covered or on another space: out of sight, as a
+        // backgrounded app is.
+        WinitWindowEvent::Occluded(hidden) => {
+            vec![PendingEvent::WindowEvent(WindowEvent::Iconify(hidden))]
+        }
+        WinitWindowEvent::ThemeChanged(theme) => {
+            let dark = theme == winit::window::Theme::Dark;
+            vec![PendingEvent::WindowEvent(WindowEvent::DarkMode(dark))]
+        }
+        WinitWindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+            vec![PendingEvent::WindowEvent(WindowEvent::ScaleFactor(
+                scale_factor,
+            ))]
+        }
         WinitWindowEvent::DroppedFile(path) => {
             DROPPED_FILES.with(|dropped| dropped.borrow_mut().push((window_id, path)));
+            vec![]
+        }
+        WinitWindowEvent::Ime(ime) => {
+            let event = crate::event::ImeEvent::from_winit(ime);
+            IME_EVENTS.with(|events| events.borrow_mut().push((window_id, event)));
             vec![]
         }
         _ => vec![],
@@ -262,19 +638,29 @@ pub struct WgpuCanvas {
     surface: Option<wgpu::Surface<'static>>,
     surface_config: wgpu::SurfaceConfiguration,
     cursor_pos: Option<(f64, f64)>,
-    key_states: [Action; Key::Unknown as usize + 1],
-    button_states: [Action; MouseButton::Button8 as usize + 1],
+    held: Held,
+    /// Whether a grab holds the cursor, so motion is read raw.
+    cursor_held: std::cell::Cell<bool>,
+    /// Between the system's `Suspended` and `Resumed`: an app in the
+    /// background that keeps rendering is one iOS ends.
+    suspended: bool,
     out_events: Sender<WindowEvent>,
     modifiers_state: ModifiersState,
     depth_texture: wgpu::Texture,
     depth_view: wgpu::TextureView,
+    /// Whether an effect reads the depth, which a multisampled one must then be
+    /// a texture for.
+    depth_readable: bool,
     /// Multisampling texture for MSAA (if enabled)
     msaa_texture: Option<wgpu::Texture>,
     msaa_view: Option<wgpu::TextureView>,
     /// Number of samples for MSAA
     sample_count: u32,
-    /// Texture for reading back pixels (for screenshots)
-    readback_texture: wgpu::Texture,
+    /// Texture for reading back pixels (for screenshots), made on the first
+    /// capture. It is as large as the surface, and a run that never takes a
+    /// shot never pays for it; a resize drops it rather than rebuilding one
+    /// nothing has asked for.
+    readback_texture: std::cell::RefCell<Option<wgpu::Texture>>,
     /// Staging buffer reused across `read_pixels` calls, grown on demand, so
     /// per-frame capture doesn't allocate (and free) a GPU buffer every call.
     screenshot_staging: RefCell<Option<wgpu::Buffer>>,
@@ -286,6 +672,8 @@ pub struct WgpuCanvas {
     /// Keep closures alive (WASM only)
     #[cfg(target_arch = "wasm32")]
     _event_closures: Vec<wasm_bindgen::JsValue>,
+    /// A screen reader's way in, for a window opened with `accessible`.
+    access: Option<Access>,
 }
 
 impl WgpuCanvas {
@@ -296,6 +684,11 @@ impl WgpuCanvas {
         out_events: Sender<WindowEvent>,
     ) -> Self {
         let canvas_setup = canvas_setup.unwrap_or_default();
+
+        // An adapter has to exist before the window is first shown.
+        let accessible = canvas_setup.accessible && access::AVAILABLE;
+        let shown = window_attrs.visible;
+        let window_attrs = window_attrs.with_visible(shown && !accessible);
 
         // Create the window.
         //
@@ -367,6 +760,12 @@ impl WgpuCanvas {
                     }
                 }
 
+                #[cfg(not(target_os = "android"))]
+                let window_attrs = {
+                    let monitor = one_turn(event_loop_opt.as_mut().unwrap(), opening_monitor);
+                    fit_to_monitor(window_attrs, monitor)
+                };
+
                 let event_loop = event_loop_opt.as_ref().unwrap();
                 #[allow(deprecated)]
                 event_loop
@@ -387,44 +786,49 @@ impl WgpuCanvas {
             let document = web_window.document().expect("Failed to get document");
 
             // Try to find an existing canvas with the configured id, or create one
-            let canvas = document
+            let page_canvas = document
                 .get_element_by_id(&canvas_setup.canvas_id)
-                .and_then(|elem| elem.dyn_into::<web_sys::HtmlCanvasElement>().ok())
-                .unwrap_or_else(|| {
-                    // Create a new canvas element
-                    let canvas = document
-                        .create_element("canvas")
-                        .expect("Failed to create canvas element")
-                        .dyn_into::<web_sys::HtmlCanvasElement>()
-                        .expect("Failed to cast to HtmlCanvasElement");
-                    canvas.set_id(&canvas_setup.canvas_id);
+                .and_then(|elem| elem.dyn_into::<web_sys::HtmlCanvasElement>().ok());
+            let created = page_canvas.is_none();
+            let canvas = page_canvas.unwrap_or_else(|| {
+                // Create a new canvas element
+                let canvas = document
+                    .create_element("canvas")
+                    .expect("Failed to create canvas element")
+                    .dyn_into::<web_sys::HtmlCanvasElement>()
+                    .expect("Failed to cast to HtmlCanvasElement");
+                canvas.set_id(&canvas_setup.canvas_id);
 
-                    // Append to body
-                    if let Some(body) = document.body() {
-                        body.append_child(&canvas)
-                            .expect("Failed to append canvas to body");
+                // Append to body
+                if let Some(body) = document.body() {
+                    body.append_child(&canvas)
+                        .expect("Failed to append canvas to body");
+                }
+
+                canvas
+            });
+
+            // A canvas kiss3d had to create is the whole page: size the
+            // document around it. One the page supplied sits in a layout the
+            // page owns, which keeps its margins and its scrolling.
+            if created {
+                if let Some(html) = document.document_element() {
+                    if let Some(html) = html.dyn_ref::<web_sys::HtmlElement>() {
+                        let style = html.style();
+                        let _ = style.set_property("margin", "0");
+                        let _ = style.set_property("padding", "0");
+                        let _ = style.set_property("width", "100%");
+                        let _ = style.set_property("height", "100%");
                     }
-
-                    canvas
-                });
-
-            // Style html and body to fill 100%
-            if let Some(html) = document.document_element() {
-                if let Some(html) = html.dyn_ref::<web_sys::HtmlElement>() {
-                    let style = html.style();
+                }
+                if let Some(body) = document.body() {
+                    let style = body.style();
                     let _ = style.set_property("margin", "0");
                     let _ = style.set_property("padding", "0");
                     let _ = style.set_property("width", "100%");
                     let _ = style.set_property("height", "100%");
+                    let _ = style.set_property("overflow", "hidden");
                 }
-            }
-            if let Some(body) = document.body() {
-                let style = body.style();
-                let _ = style.set_property("margin", "0");
-                let _ = style.set_property("padding", "0");
-                let _ = style.set_property("width", "100%");
-                let _ = style.set_property("height", "100%");
-                let _ = style.set_property("overflow", "hidden");
             }
 
             let window_attrs = window_attrs.with_canvas(Some(canvas));
@@ -447,6 +851,15 @@ impl WgpuCanvas {
         };
 
         let window = Arc::new(window);
+        let access = accessible.then(|| Access::attach(&window));
+        if accessible {
+            // In a loop turn, so the resize AppKit reports as it shrinks a
+            // window too big for the screen reaches the canvas.
+            #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+            with_active_loop(|_| window.set_visible(shown));
+            #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+            window.set_visible(shown);
+        }
 
         // Check if we already have a context initialized (multi-window case)
         let (surface, surface_format) = if Context::is_initialized() {
@@ -482,6 +895,7 @@ impl WgpuCanvas {
             // connected to another API". Separate instances mean the failed
             // candidate's surface is dropped — and the window disconnected —
             // before the next backend touches it.
+            let asked = web_time::Instant::now();
             let request = |backends| {
                 let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                     backends,
@@ -537,6 +951,7 @@ impl WgpuCanvas {
                 })
                 .await
                 .expect("Failed to create device");
+            Context::note_device_wait(asked.elapsed());
 
             // Get surface capabilities
             // We explicitly prefer non-sRGB formats for consistent behavior across platforms.
@@ -562,8 +977,7 @@ impl WgpuCanvas {
         // Get surface capabilities for alpha mode
         let surface_caps = surface.get_capabilities(&ctxt.adapter);
 
-        // Get the actual window size
-        let size = window.inner_size();
+        let size = drawable_size(&window);
         let width = size.width.max(1);
         let height = size.height.max(1);
 
@@ -590,15 +1004,29 @@ impl WgpuCanvas {
             width,
             height,
             present_mode,
-            alpha_mode: surface_caps.alpha_modes[0],
+            // Opaque where offered: a WebGPU canvas lists premultiplied first,
+            // and the page would show through every pixel left at alpha 0.
+            alpha_mode: if surface_caps
+                .alpha_modes
+                .contains(&wgpu::CompositeAlphaMode::Opaque)
+            {
+                wgpu::CompositeAlphaMode::Opaque
+            } else {
+                surface_caps.alpha_modes[0]
+            },
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&ctxt.device, &surface_config);
 
         // Create depth texture
-        let (depth_texture, depth_view) =
-            Self::create_depth_texture(&ctxt.device, width, height, canvas_setup.samples as u32);
+        let (depth_texture, depth_view) = Self::create_depth_texture(
+            &ctxt.device,
+            width,
+            height,
+            canvas_setup.samples as u32,
+            false,
+        );
 
         // Create MSAA texture if needed
         let sample_count = canvas_setup.samples as u32;
@@ -615,9 +1043,8 @@ impl WgpuCanvas {
             (None, None)
         };
 
-        // Create readback texture for screenshots
-        let readback_texture =
-            Self::create_readback_texture(&ctxt.device, width, height, surface_format);
+        // The readback texture is built on the first capture, not here.
+        let readback_texture = std::cell::RefCell::new(None);
 
         // Set up WASM event listeners
         #[cfg(target_arch = "wasm32")]
@@ -634,22 +1061,21 @@ impl WgpuCanvas {
                     let canvas_clone = canvas.clone();
                     let closure =
                         Closure::<dyn FnMut(_)>::new(move |event: web_sys::PointerEvent| {
-                            // Get coordinates relative to canvas, accounting for CSS scaling
-                            let rect = canvas_clone.get_bounding_client_rect();
-                            let css_x = event.client_x() as f64 - rect.left();
-                            let css_y = event.client_y() as f64 - rect.top();
-
-                            // Scale from CSS pixels to canvas pixels
-                            let scale_x = canvas_clone.width() as f64 / rect.width();
-                            let scale_y = canvas_clone.height() as f64 / rect.height();
-                            let x = css_x * scale_x;
-                            let y = css_y * scale_y;
-
-                            pending.borrow_mut().push(WindowEvent::CursorPos(
-                                x,
-                                y,
-                                event.modifiers(),
-                            ));
+                            let (x, y) = canvas_point(&canvas_clone, &event);
+                            let mut pending = pending.borrow_mut();
+                            pending.push(WindowEvent::CursorPos(x, y, event.modifiers()));
+                            // A locked pointer keeps its place; only the
+                            // movement says where the mouse went.
+                            let locked = web_sys::window()
+                                .and_then(|page| page.document())
+                                .and_then(|document| document.pointer_lock_element())
+                                .is_some();
+                            if locked {
+                                pending.push(WindowEvent::MouseMotion(
+                                    f64::from(event.movement_x()),
+                                    f64::from(event.movement_y()),
+                                ));
+                            }
                         });
                     let _ = canvas.add_event_listener_with_callback(
                         "pointermove",
@@ -661,12 +1087,20 @@ impl WgpuCanvas {
                 // Pointer down
                 {
                     let pending = pending_events.clone();
+                    let canvas_clone = canvas.clone();
                     let closure =
                         Closure::<dyn FnMut(_)>::new(move |event: web_sys::PointerEvent| {
                             // Only handle mouse pointer type (not touch - that's handled separately)
                             if event.pointer_type() == "mouse" {
                                 let button = translate_web_mouse_button(event.button());
-                                pending.borrow_mut().push(WindowEvent::MouseButton(
+                                let (x, y) = canvas_point(&canvas_clone, &event);
+                                // The release then arrives here even off the canvas.
+                                let _ = canvas_clone.set_pointer_capture(event.pointer_id());
+                                let mut pending = pending.borrow_mut();
+                                // Where the press happened, which no move may
+                                // have reported: a tap that never moved.
+                                pending.push(WindowEvent::CursorPos(x, y, event.modifiers()));
+                                pending.push(WindowEvent::MouseButton(
                                     button,
                                     Action::Press,
                                     event.modifiers(),
@@ -683,12 +1117,16 @@ impl WgpuCanvas {
                 // Pointer up
                 {
                     let pending = pending_events.clone();
+                    let canvas_clone = canvas.clone();
                     let closure =
                         Closure::<dyn FnMut(_)>::new(move |event: web_sys::PointerEvent| {
                             // Only handle mouse pointer type (not touch - that's handled separately)
                             if event.pointer_type() == "mouse" {
                                 let button = translate_web_mouse_button(event.button());
-                                pending.borrow_mut().push(WindowEvent::MouseButton(
+                                let (x, y) = canvas_point(&canvas_clone, &event);
+                                let mut pending = pending.borrow_mut();
+                                pending.push(WindowEvent::CursorPos(x, y, event.modifiers()));
+                                pending.push(WindowEvent::MouseButton(
                                     button,
                                     Action::Release,
                                     event.modifiers(),
@@ -709,14 +1147,18 @@ impl WgpuCanvas {
                         Closure::<dyn FnMut(_)>::new(move |event: web_sys::WheelEvent| {
                             // Prevent default scrolling behavior
                             event.prevent_default();
-                            // Scale based on delta mode to match native behavior:
-                            // Browsers report much larger pixel deltas than native platforms,
-                            // so we normalize them to produce similar scroll behavior.
+                            // In CSS pixels, which are the page's points: a
+                            // trackpad's and a wheel's steps move the canvas as
+                            // far as they would move the page around it. A line
+                            // is a browser's line height, a page the window's.
                             // 0 = DOM_DELTA_PIXEL, 1 = DOM_DELTA_LINE, 2 = DOM_DELTA_PAGE
                             let scale = match event.delta_mode() {
-                                0 => 0.1,  // Pixel mode - scale down (browsers report ~100px per tick)
-                                1 => 1.0,  // Line mode - use as-is (browsers report ~1-3 lines)
-                                _ => 10.0, // Page mode - scale up slightly
+                                0 => 1.0,
+                                1 => WEB_LINE_PIXELS,
+                                _ => web_sys::window()
+                                    .and_then(|window| window.inner_height().ok())
+                                    .and_then(|height| height.as_f64())
+                                    .unwrap_or(WEB_LINE_PIXELS * 20.0),
                             };
                             let dx = event.delta_x() * scale;
                             let dy = -event.delta_y() * scale; // Invert for natural scrolling
@@ -746,9 +1188,15 @@ impl WgpuCanvas {
                     closures.push(closure.into_js_value());
                 }
 
-                // Touch events
-                {
+                // Touch, in the same canvas pixels as the pointer.
+                for (name, action) in [
+                    ("touchstart", TouchAction::Start),
+                    ("touchmove", TouchAction::Move),
+                    ("touchend", TouchAction::End),
+                    ("touchcancel", TouchAction::Cancel),
+                ] {
                     let pending = pending_events.clone();
+                    let canvas_clone = canvas.clone();
                     let closure =
                         Closure::<dyn FnMut(_)>::new(move |event: web_sys::TouchEvent| {
                             event.prevent_default();
@@ -756,98 +1204,35 @@ impl WgpuCanvas {
                             let touches = event.changed_touches();
                             for i in 0..touches.length() {
                                 if let Some(touch) = touches.get(i) {
+                                    let (x, y) = canvas_point_at(
+                                        &canvas_clone,
+                                        f64::from(touch.client_x()),
+                                        f64::from(touch.client_y()),
+                                    );
                                     pending.borrow_mut().push(WindowEvent::Touch(
                                         touch.identifier() as u64,
-                                        touch.client_x() as f64,
-                                        touch.client_y() as f64,
-                                        TouchAction::Start,
+                                        x,
+                                        y,
+                                        action,
                                         modifiers,
                                     ));
                                 }
                             }
                         });
-                    let _ = canvas.add_event_listener_with_callback(
-                        "touchstart",
-                        closure.as_ref().unchecked_ref(),
-                    );
+                    let _ = canvas
+                        .add_event_listener_with_callback(name, closure.as_ref().unchecked_ref());
                     closures.push(closure.into_js_value());
                 }
 
-                {
+                // The pointer leaving the canvas ends hover, as `CursorLeft` does.
+                for (name, inside) in [("pointerenter", true), ("pointerleave", false)] {
                     let pending = pending_events.clone();
                     let closure =
-                        Closure::<dyn FnMut(_)>::new(move |event: web_sys::TouchEvent| {
-                            event.prevent_default();
-                            let modifiers = event.modifiers();
-                            let touches = event.changed_touches();
-                            for i in 0..touches.length() {
-                                if let Some(touch) = touches.get(i) {
-                                    pending.borrow_mut().push(WindowEvent::Touch(
-                                        touch.identifier() as u64,
-                                        touch.client_x() as f64,
-                                        touch.client_y() as f64,
-                                        TouchAction::Move,
-                                        modifiers,
-                                    ));
-                                }
-                            }
+                        Closure::<dyn FnMut(_)>::new(move |_event: web_sys::PointerEvent| {
+                            pending.borrow_mut().push(WindowEvent::CursorEnter(inside));
                         });
-                    let _ = canvas.add_event_listener_with_callback(
-                        "touchmove",
-                        closure.as_ref().unchecked_ref(),
-                    );
-                    closures.push(closure.into_js_value());
-                }
-
-                {
-                    let pending = pending_events.clone();
-                    let closure =
-                        Closure::<dyn FnMut(_)>::new(move |event: web_sys::TouchEvent| {
-                            event.prevent_default();
-                            let modifiers = event.modifiers();
-                            let touches = event.changed_touches();
-                            for i in 0..touches.length() {
-                                if let Some(touch) = touches.get(i) {
-                                    pending.borrow_mut().push(WindowEvent::Touch(
-                                        touch.identifier() as u64,
-                                        touch.client_x() as f64,
-                                        touch.client_y() as f64,
-                                        TouchAction::End,
-                                        modifiers,
-                                    ));
-                                }
-                            }
-                        });
-                    let _ = canvas.add_event_listener_with_callback(
-                        "touchend",
-                        closure.as_ref().unchecked_ref(),
-                    );
-                    closures.push(closure.into_js_value());
-                }
-
-                {
-                    let pending = pending_events.clone();
-                    let closure =
-                        Closure::<dyn FnMut(_)>::new(move |event: web_sys::TouchEvent| {
-                            event.prevent_default();
-                            let modifiers = event.modifiers();
-                            let touches = event.changed_touches();
-                            for i in 0..touches.length() {
-                                if let Some(touch) = touches.get(i) {
-                                    pending.borrow_mut().push(WindowEvent::Touch(
-                                        touch.identifier() as u64,
-                                        touch.client_x() as f64,
-                                        touch.client_y() as f64,
-                                        TouchAction::Cancel,
-                                        modifiers,
-                                    ));
-                                }
-                            }
-                        });
-                    let _ = canvas.add_event_listener_with_callback(
-                        "touchcancel",
-                        closure.as_ref().unchecked_ref(),
-                    );
+                    let _ = canvas
+                        .add_event_listener_with_callback(name, closure.as_ref().unchecked_ref());
                     closures.push(closure.into_js_value());
                 }
             }
@@ -859,16 +1244,37 @@ impl WgpuCanvas {
                 let closure = Closure::<dyn FnMut(_)>::new(move |event: web_sys::KeyboardEvent| {
                     let key = translate_web_key(&event.code());
                     let modifiers = event.modifiers();
-                    pending
-                        .borrow_mut()
-                        .push(WindowEvent::Key(key, Action::Press, modifiers));
+                    // The hidden input a phone types into reports its text
+                    // and deletes as `beforeinput` (window::web_text), and a
+                    // key of a composition is the input method's.
+                    let hidden = super::web_text::owns(event.target());
+                    if hidden && (event.is_composing() || event.key_code() == 229) {
+                        return;
+                    }
+                    if !(hidden && matches!(key, Key::Back | Key::Delete)) {
+                        pending
+                            .borrow_mut()
+                            .push(WindowEvent::Key(key, Action::Press, modifiers));
+                    }
+                    // macOS sends no keyup for a key released while ⌘ is held,
+                    // which would leave that key pressed for good. Remember it
+                    // and release it when ⌘ itself goes up, so it still reads
+                    // as held for as long as it really is.
+                    if modifiers.contains(Modifiers::Super)
+                        && apple_platform()
+                        && !is_modifier_key(key)
+                    {
+                        SUPER_HELD_KEYS.with(|held| {
+                            let mut held = held.borrow_mut();
+                            if !held.contains(&key) {
+                                held.push(key);
+                            }
+                        });
+                    }
                     // Emit a Char event for single-character (printable) keys so
-                    // egui text fields receive text input. Skip when a command
-                    // modifier is held so shortcuts (e.g. Ctrl+A) don't insert text,
-                    // mirroring the native path which relies on winit's `text` field.
-                    let command = Modifiers::Control | Modifiers::Super;
+                    // egui text fields receive text input.
                     let key_string = event.key();
-                    if !modifiers.intersects(command) && key_string.chars().count() == 1 {
+                    if !hidden && !is_shortcut(modifiers) && key_string.chars().count() == 1 {
                         if let Some(ch) = key_string.chars().next() {
                             pending.borrow_mut().push(WindowEvent::Char(ch));
                         }
@@ -883,14 +1289,36 @@ impl WgpuCanvas {
                 let pending = pending_events.clone();
                 let closure = Closure::<dyn FnMut(_)>::new(move |event: web_sys::KeyboardEvent| {
                     let key = translate_web_key(&event.code());
-                    pending.borrow_mut().push(WindowEvent::Key(
-                        key,
-                        Action::Release,
-                        event.modifiers(),
-                    ));
+                    let modifiers = event.modifiers();
+                    pending
+                        .borrow_mut()
+                        .push(WindowEvent::Key(key, Action::Release, modifiers));
+                    // ⌘ is up, so the keys it swallowed the keyup of are too.
+                    if !modifiers.contains(Modifiers::Super) {
+                        let swallowed = SUPER_HELD_KEYS.with(|held| held.take());
+                        let mut pending = pending.borrow_mut();
+                        for key in swallowed {
+                            pending.push(WindowEvent::Key(key, Action::Release, modifiers));
+                        }
+                    }
                 });
                 let _ = web_window
                     .add_event_listener_with_callback("keyup", closure.as_ref().unchecked_ref());
+                closures.push(closure.into_js_value());
+            }
+
+            // A key or button let go while the page is not focused sends no
+            // release here, so losing focus lets go of everything held.
+            for (name, focused) in [("blur", false), ("focus", true)] {
+                let pending = pending_events.clone();
+                let closure = Closure::<dyn FnMut(_)>::new(move |_event: web_sys::Event| {
+                    if !focused {
+                        SUPER_HELD_KEYS.with(|held| held.take());
+                    }
+                    pending.borrow_mut().push(WindowEvent::Focus(focused));
+                });
+                let _ = web_window
+                    .add_event_listener_with_callback(name, closure.as_ref().unchecked_ref());
                 closures.push(closure.into_js_value());
             }
 
@@ -901,18 +1329,21 @@ impl WgpuCanvas {
         let window_id = window.id();
 
         WgpuCanvas {
+            access,
             window: Some(window),
             #[cfg(not(target_arch = "wasm32"))]
             window_id: Some(window_id),
             surface: Some(surface),
             surface_config,
             cursor_pos: None,
-            key_states: [Action::Release; Key::Unknown as usize + 1],
-            button_states: [Action::Release; MouseButton::Button8 as usize + 1],
+            held: Held::default(),
+            cursor_held: std::cell::Cell::new(false),
+            suspended: false,
             out_events,
             modifiers_state: ModifiersState::default(),
             depth_texture,
             depth_view,
+            depth_readable: false,
             msaa_texture,
             msaa_view,
             sample_count,
@@ -943,20 +1374,32 @@ impl WgpuCanvas {
         let surface_format = if Context::is_initialized() {
             Context::get().surface_format
         } else {
+            let asked = web_time::Instant::now();
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::all(),
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
             });
 
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::default(),
-                    compatible_surface: None,
-                    force_fallback_adapter: false,
-                    apply_limit_buckets: false,
-                })
-                .await
-                .expect("Failed to find an appropriate adapter");
+            let ask = async |fallback: bool| {
+                instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::default(),
+                        compatible_surface: None,
+                        force_fallback_adapter: fallback,
+                        apply_limit_buckets: false,
+                    })
+                    .await
+                    .ok()
+            };
+            // A machine with no GPU driver still has a software one: WARP on
+            // Windows, lavapipe where Mesa is installed. Slow, and the only
+            // way a surface-less render runs on a CI box at all.
+            let adapter = match ask(false).await {
+                Some(adapter) => adapter,
+                None => ask(true)
+                    .await
+                    .expect("Failed to find an appropriate adapter, software one included"),
+            };
 
             let required_features = device_features(&adapter, canvas_setup.required_features);
             let (device, queue) = adapter
@@ -973,6 +1416,7 @@ impl WgpuCanvas {
                 })
                 .await
                 .expect("Failed to create device");
+            Context::note_device_wait(asked.elapsed());
 
             // No surface to query for a preferred format; pick a widely
             // supported non-sRGB format (gamma is handled in shaders).
@@ -998,7 +1442,7 @@ impl WgpuCanvas {
         };
 
         let (depth_texture, depth_view) =
-            Self::create_depth_texture(&ctxt.device, width, height, sample_count);
+            Self::create_depth_texture(&ctxt.device, width, height, sample_count, false);
         let (msaa_texture, msaa_view) = if sample_count > 1 {
             let (tex, view) = Self::create_msaa_texture(
                 &ctxt.device,
@@ -1011,22 +1455,24 @@ impl WgpuCanvas {
         } else {
             (None, None)
         };
-        let readback_texture =
-            Self::create_readback_texture(&ctxt.device, width, height, surface_format);
+        let readback_texture = std::cell::RefCell::new(None);
 
         WgpuCanvas {
+            access: None,
             window: None,
             #[cfg(not(target_arch = "wasm32"))]
             window_id: None,
             surface: None,
             surface_config,
             cursor_pos: None,
-            key_states: [Action::Release; Key::Unknown as usize + 1],
-            button_states: [Action::Release; MouseButton::Button8 as usize + 1],
+            held: Held::default(),
+            cursor_held: std::cell::Cell::new(false),
+            suspended: false,
             out_events,
             modifiers_state: ModifiersState::default(),
             depth_texture,
             depth_view,
+            depth_readable: false,
             msaa_texture,
             msaa_view,
             sample_count,
@@ -1064,10 +1510,71 @@ impl WgpuCanvas {
             return;
         }
         self.surface_config.present_mode = present_mode;
-        if let Some(surface) = &self.surface {
-            let ctxt = Context::get();
+        self.configure_surface();
+    }
+
+    /// Configures the surface with `surface_config`; whether it took. A
+    /// failure is a validation error, which wgpu treats as fatal outside a
+    /// scope: here it is logged and the next frame tries again. On Android it
+    /// means the system has taken the window (between the surface's loss and
+    /// the `Suspended` that says so), so the surface is dropped there, and
+    /// `Resumed` builds a new one.
+    fn configure_surface(&mut self) -> bool {
+        let Some(surface) = &self.surface else {
+            return false;
+        };
+        let ctxt = Context::get();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let scope = ctxt.device.push_error_scope(wgpu::ErrorFilter::Validation);
             surface.configure(&ctxt.device, &self.surface_config);
+            if let Some(error) = crate::pollster::block_on(scope.pop()) {
+                log::warn!("the surface could not be configured: {error}");
+                #[cfg(target_os = "android")]
+                {
+                    self.surface = None;
+                }
+                return false;
+            }
         }
+        #[cfg(target_arch = "wasm32")]
+        surface.configure(&ctxt.device, &self.surface_config);
+        true
+    }
+
+    /// Builds the surface anew on the window, on `Resumed`. Android only: the
+    /// native window, and every surface on it, lives between `Resumed` and
+    /// `Suspended`. Whether a surface is left.
+    #[cfg(target_os = "android")]
+    fn restore_surface(&mut self) -> bool {
+        let Some(window) = &self.window else {
+            return false;
+        };
+        match Context::get().instance.create_surface(window.clone()) {
+            Ok(surface) => self.surface = Some(surface),
+            Err(error) => {
+                log::warn!("the surface could not be made, waiting to be resumed: {error}");
+                return false;
+            }
+        }
+        self.configure_surface()
+    }
+
+    /// Brings the surface to the size the window has now, read from the
+    /// window rather than from an event, and tells the app. Whether it changed.
+    fn fit_to_window(&mut self) -> bool {
+        let Some(size) = self.window.as_deref().map(drawable_size) else {
+            return false;
+        };
+        let current = (self.surface_config.width, self.surface_config.height);
+        if size.width == 0 || size.height == 0 || (size.width, size.height) == current {
+            return false;
+        }
+        self.resize(size.width, size.height);
+        let _ = self
+            .out_events
+            .send(WindowEvent::FramebufferSize(size.width, size.height));
+        true
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1080,12 +1587,15 @@ impl WgpuCanvas {
         let ctxt = Context::get();
         self.surface_config.width = width;
         self.surface_config.height = height;
-        if let Some(surface) = &self.surface {
-            surface.configure(&ctxt.device, &self.surface_config);
-        }
+        self.configure_surface();
 
-        let (depth_texture, depth_view) =
-            Self::create_depth_texture(&ctxt.device, width, height, self.sample_count);
+        let (depth_texture, depth_view) = Self::create_depth_texture(
+            &ctxt.device,
+            width,
+            height,
+            self.sample_count,
+            self.depth_readable,
+        );
         self.depth_texture = depth_texture;
         self.depth_view = depth_view;
 
@@ -1101,8 +1611,29 @@ impl WgpuCanvas {
             self.msaa_view = Some(msaa_view);
         }
 
-        self.readback_texture =
-            Self::create_readback_texture(&ctxt.device, width, height, self.surface_config.format);
+        // Dropped, not rebuilt: the next capture makes one at the new size.
+        self.readback_texture.replace(None);
+    }
+
+    /// Make the depth buffer one an effect can read, or stop; a multisampled
+    /// one is rebuilt to match.
+    pub(crate) fn set_depth_readable(&mut self, readable: bool) {
+        if self.depth_readable == readable {
+            return;
+        }
+        self.depth_readable = readable;
+        if self.sample_count > 1 {
+            let ctxt = Context::get();
+            let (depth_texture, depth_view) = Self::create_depth_texture(
+                &ctxt.device,
+                self.surface_config.width.max(1),
+                self.surface_config.height.max(1),
+                self.sample_count,
+                readable,
+            );
+            self.depth_texture = depth_texture;
+            self.depth_view = depth_view;
+        }
     }
 
     /// Changes the MSAA sample count, recreating the size-dependent attachments
@@ -1123,8 +1654,13 @@ impl WgpuCanvas {
         let width = self.surface_config.width.max(1);
         let height = self.surface_config.height.max(1);
 
-        let (depth_texture, depth_view) =
-            Self::create_depth_texture(&ctxt.device, width, height, sample_count);
+        let (depth_texture, depth_view) = Self::create_depth_texture(
+            &ctxt.device,
+            width,
+            height,
+            sample_count,
+            self.depth_readable,
+        );
         self.depth_texture = depth_texture;
         self.depth_view = depth_view;
 
@@ -1150,8 +1686,16 @@ impl WgpuCanvas {
         width: u32,
         height: u32,
         sample_count: u32,
+        readable: bool,
     ) -> (wgpu::Texture, wgpu::TextureView) {
         let sample_count = sample_count.max(1);
+        // A multisampled depth is a texture only while an effect reads it: GLES
+        // makes it a multisampled texture then, which some drivers cannot attach.
+        let usage = if sample_count == 1 || readable {
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+        } else {
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        };
         // Ensure minimum dimensions of 1x1 to avoid wgpu validation errors
         let width = width.max(1);
         let height = height.max(1);
@@ -1166,7 +1710,7 @@ impl WgpuCanvas {
             sample_count,
             dimension: wgpu::TextureDimension::D2,
             format: Context::depth_format(),
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1201,6 +1745,22 @@ impl WgpuCanvas {
         (texture, view)
     }
 
+    /// The readback texture, built at the surface's current size the first
+    /// time a capture asks for it. Cloning is cheap: a `wgpu::Texture` is a
+    /// handle.
+    fn readback_texture(&self) -> wgpu::Texture {
+        let mut slot = self.readback_texture.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(Self::create_readback_texture(
+                &Context::get().device,
+                self.surface_config.width,
+                self.surface_config.height,
+                self.surface_config.format,
+            ));
+        }
+        slot.as_ref().expect("just built").clone()
+    }
+
     fn create_readback_texture(
         device: &wgpu::Device,
         width: u32,
@@ -1226,114 +1786,135 @@ impl WgpuCanvas {
         })
     }
 
-    /// Polls events from the window system.
-    pub fn poll_events(&mut self) {
+    /// Polls events from the window system. Answers whether any arrived.
+    pub fn poll_events(&mut self) -> bool {
+        self.wait_events(Some(std::time::Duration::ZERO))
+    }
+
+    /// Something that ends a [`Self::wait_events`] from another thread.
+    /// `None` where the loop is not kiss3d's to pump.
+    pub fn waker(&self) -> Option<Waker> {
+        loop_waker()
+    }
+
+    /// What a screen reader asked since the last call.
+    #[cfg(feature = "egui")]
+    pub fn take_access_events(&self) -> Vec<crate::window::AccessEvent> {
+        self.access
+            .as_ref()
+            .map_or_else(Vec::new, Access::take_events)
+    }
+
+    /// Hand a screen reader what changed. The platform drops it while none has
+    /// asked; the first update after [`AccessEvent::Activated`] has to be the
+    /// whole tree.
+    ///
+    /// [`AccessEvent::Activated`]: crate::window::AccessEvent::Activated
+    #[cfg(feature = "egui")]
+    pub fn update_access(&self, update: egui::accesskit::TreeUpdate) {
+        if let Some(access) = &self.access {
+            access.update(update);
+        }
+    }
+
+    /// Blocks until the window system has an event, a [`Waker`] wakes it, or
+    /// `timeout` passes, then polls as [`Self::poll_events`] does; `None`
+    /// waits for as long as it takes. Answers whether anything arrived. The
+    /// web and iOS own their loops and cannot block here, so there it polls.
+    pub fn wait_events(&mut self, timeout: Option<std::time::Duration>) -> bool {
         // A headless canvas has no window and no event loop; nothing to poll.
         if self.window.is_none() {
-            return;
+            return false;
         }
+        let (timeout, owed) = self.before_pump(timeout);
+        // iOS never pumps: winit owns the loop there (see `window::ios`) and
+        // feeds `collect_window_event` itself, so only the drain runs.
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+        let pumped = pump_loop(timeout, &mut || {});
+        #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+        let pumped = {
+            let _ = timeout;
+            false
+        };
+        owed | pumped | self.drain_events()
+    }
 
+    /// The wait a pump may take, and whether a frame is owed before it.
+    pub(crate) fn before_pump(
+        &mut self,
+        timeout: Option<std::time::Duration>,
+    ) -> (Option<std::time::Duration>, bool) {
+        // Typing held back for this poll waits for nothing.
+        let held = TYPED.with(|queue| !queue.borrow().is_empty());
+        let timeout = if held {
+            Some(std::time::Duration::ZERO)
+        } else {
+            timeout
+        };
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        if WOKEN.with(|woken| woken.take()) {
+            return (Some(std::time::Duration::ZERO), true);
+        }
+        // AppKit resizes a window before a call returns (a zoom, a style
+        // change). Made between pumps, winit drops the resize, with no handler
+        // set to take it; made inside one's turn, it hands it over a pump
+        // late. The size is read before each pump instead, which then does not
+        // wait: a frame is owed at the new size.
+        #[cfg(target_os = "macos")]
+        if self.window.is_some() && self.fit_to_window() {
+            log::debug!("the window changed size between pumps, unannounced");
+            return (Some(std::time::Duration::ZERO), true);
+        }
+        (timeout, false)
+    }
+
+    /// Hand over what the pumps heard since the last drain. Answers whether
+    /// anything arrived.
+    pub(crate) fn drain_events(&mut self) -> bool {
+        // A headless canvas has no window and no event loop; nothing to drain.
+        if self.window.is_none() {
+            return false;
+        }
+        // AppKit hands a resize over a pump late, or never: the size is read.
+        #[cfg(target_os = "macos")]
+        let mut arrived = self.fit_to_window();
+        #[cfg(not(target_os = "macos"))]
+        let mut arrived = false;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // iOS never pumps: winit owns the loop there (see `window::ios`)
-            // and feeds `collect_window_event` itself, so only the drain below
-            // runs. Everywhere else, pump all events into the shared storage
-            // first.
-            #[cfg(not(target_os = "ios"))]
-            {
-                use winit::platform::pump_events::EventLoopExtPumpEvents;
-
-                struct EventCollector;
-
-                impl ApplicationHandler for EventCollector {
-                    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
-                        // Only Android acts on these: its surface dies with the
-                        // activity. Desktop delivers a Resumed at startup and
-                        // nothing on minimize, so there is nothing to do there.
-                        #[cfg(target_os = "android")]
-                        LIFECYCLE_EVENTS.with(|events| {
-                            events.borrow_mut().push(LifecycleEvent::Resumed);
-                        });
-                    }
-
-                    #[cfg(target_os = "android")]
-                    fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-                        LIFECYCLE_EVENTS.with(|events| {
-                            events.borrow_mut().push(LifecycleEvent::Suspended);
-                        });
-                    }
-
-                    fn window_event(
-                        &mut self,
-                        _event_loop: &ActiveEventLoop,
-                        window_id: winit::window::WindowId,
-                        event: WinitWindowEvent,
-                    ) {
-                        collect_window_event(window_id, event);
-                    }
-                }
-
-                let timeout = Some(std::time::Duration::ZERO);
-                EVENT_LOOP.with(|event_loop_cell| {
-                    if let Some(ref mut event_loop) = *event_loop_cell.borrow_mut() {
-                        let mut collector = EventCollector;
-                        let _ = event_loop.pump_app_events(timeout, &mut collector);
-                    }
-                });
-            }
-
-            // Android: the native window lives only between Resumed and
-            // Suspended, so the surface must die and be reborn with it. While
-            // it is gone `get_current_texture` returns None and frames skip.
-            #[cfg(target_os = "android")]
+            // Told to the app as window events: an app in the background is
+            // an iconified window. Android: the native window lives only
+            // between Resumed and Suspended, so the surface must die and be
+            // reborn with it; while it is gone frames skip.
+            #[cfg(not(target_arch = "wasm32"))]
             {
                 let lifecycle: Vec<LifecycleEvent> =
                     LIFECYCLE_EVENTS.with(|events| events.borrow_mut().drain(..).collect());
                 for event in lifecycle {
                     match event {
+                        LifecycleEvent::Suspended => self.suspended = true,
+                        LifecycleEvent::Resumed => self.suspended = false,
+                        LifecycleEvent::LowMemory => {}
+                    }
+                    let _ = self.out_events.send(match event {
+                        LifecycleEvent::LowMemory => WindowEvent::LowMemory,
+                        LifecycleEvent::Suspended => WindowEvent::Iconify(true),
+                        LifecycleEvent::Resumed => WindowEvent::Iconify(false),
+                    });
+                    #[cfg(target_os = "android")]
+                    match event {
+                        LifecycleEvent::LowMemory => {}
                         LifecycleEvent::Suspended => {
                             self.surface = None;
                         }
                         LifecycleEvent::Resumed => {
                             if self.surface.is_none() {
-                                if let Some(window) = &self.window {
-                                    let ctxt = Context::get();
-                                    let surface = ctxt
-                                        .instance
-                                        .create_surface(window.clone())
-                                        .expect("Failed to recreate surface after resume");
-                                    let size = window.inner_size();
-                                    self.surface_config.width = size.width.max(1);
-                                    self.surface_config.height = size.height.max(1);
-                                    surface.configure(&ctxt.device, &self.surface_config);
-                                    self.surface = Some(surface);
-                                }
+                                self.restore_surface();
+                                // A rotation while away changed the size, and the
+                                // depth and MSAA targets have to follow it too.
+                                self.fit_to_window();
                             }
                         }
-                    }
-                }
-            }
-
-            // iOS: text the system keyboard produced (window::ios) joins the
-            // stream as ordinary typing, so text fields cannot tell a soft
-            // keyboard from a hardware one.
-            #[cfg(target_os = "ios")]
-            for text_event in super::ios::take_text_events() {
-                match text_event {
-                    super::ios::TextEvent::Char(c) => {
-                        let _ = self.out_events.send(WindowEvent::Char(c));
-                    }
-                    super::ios::TextEvent::Backspace => {
-                        let _ = self.out_events.send(WindowEvent::Key(
-                            Key::Back,
-                            Action::Press,
-                            Modifiers::empty(),
-                        ));
-                        let _ = self.out_events.send(WindowEvent::Key(
-                            Key::Back,
-                            Action::Release,
-                            Modifiers::empty(),
-                        ));
                     }
                 }
             }
@@ -1345,21 +1926,25 @@ impl WgpuCanvas {
                     .remove(&self.window_id.unwrap())
                     .unwrap_or_default()
             });
+            arrived |= !events.is_empty();
 
             for event in events {
                 match event {
                     PendingEvent::WindowEvent(we) => {
+                        self.note(&we);
                         // Winit reports modifiers separately from the events they apply to,
                         // so the mask is stamped in here, once the preceding
                         // `PendingEvent::Modifiers` of this batch have been applied.
                         let modifiers = translate_modifiers(self.modifiers_state);
-                        let _ = self.out_events.send(we.with_modifiers(modifiers));
+                        if let Some(we) = stamped(we, modifiers) {
+                            let _ = self.out_events.send(we);
+                        }
                     }
                     PendingEvent::ButtonState(button, action) => {
-                        self.button_states[button as usize] = action;
+                        self.held.set_button(button, action);
                     }
                     PendingEvent::KeyState(key, action) => {
-                        self.key_states[key as usize] = action;
+                        self.held.set_key(key, action);
                     }
                     PendingEvent::CursorPos(x, y) => {
                         self.cursor_pos = Some((x, y));
@@ -1367,136 +1952,70 @@ impl WgpuCanvas {
                     PendingEvent::Modifiers(m) => {
                         self.modifiers_state = m;
                     }
-                    PendingEvent::Resize { width, height } => {
-                        let ctxt = Context::get();
-
-                        // Resize surface
-                        self.surface_config.width = width;
-                        self.surface_config.height = height;
-                        if let Some(surface) = &self.surface {
-                            surface.configure(&ctxt.device, &self.surface_config);
-                        }
-
-                        // Recreate depth texture
-                        let (new_depth, new_depth_view) = Self::create_depth_texture(
-                            &ctxt.device,
-                            width,
-                            height,
-                            self.sample_count,
-                        );
-                        self.depth_texture = new_depth;
-                        self.depth_view = new_depth_view;
-
-                        // Recreate MSAA texture if needed
-                        if self.sample_count > 1 {
-                            let (new_msaa, new_msaa_view) = Self::create_msaa_texture(
-                                &ctxt.device,
-                                width,
-                                height,
-                                self.surface_config.format,
-                                self.sample_count,
-                            );
-                            self.msaa_texture = Some(new_msaa);
-                            self.msaa_view = Some(new_msaa_view);
-                        }
-
-                        // Recreate readback texture
-                        self.readback_texture = Self::create_readback_texture(
-                            &ctxt.device,
-                            width,
-                            height,
-                            self.surface_config.format,
-                        );
+                    PendingEvent::Resize => {
+                        self.fit_to_window();
                     }
                 }
             }
+
+            let motion = RAW_MOTION.with(|motion| motion.replace((0.0, 0.0)));
+            if self.cursor_held.get() && motion != (0.0, 0.0) {
+                let _ = self
+                    .out_events
+                    .send(WindowEvent::MouseMotion(motion.0, motion.1));
+                arrived = true;
+            }
         }
+
+        // A browser has no pump: it reports a canvas late, so every poll looks.
+        #[cfg(target_arch = "wasm32")]
+        {
+            arrived |= self.fit_to_window();
+        }
+
+        arrived |= self.feed_typed();
 
         #[cfg(target_arch = "wasm32")]
         {
-            // Check for resize - compare current window size to surface config
-            let current_size = self.window.as_ref().unwrap().inner_size();
-            if current_size.width > 0
-                && current_size.height > 0
-                && (current_size.width != self.surface_config.width
-                    || current_size.height != self.surface_config.height)
-            {
-                let ctxt = Context::get();
-
-                // Resize surface
-                self.surface_config.width = current_size.width;
-                self.surface_config.height = current_size.height;
-                if let Some(surface) = &self.surface {
-                    surface.configure(&ctxt.device, &self.surface_config);
-                }
-
-                // Recreate depth texture
-                let (new_depth, new_depth_view) = Self::create_depth_texture(
-                    &ctxt.device,
-                    current_size.width,
-                    current_size.height,
-                    self.sample_count,
-                );
-                self.depth_texture = new_depth;
-                self.depth_view = new_depth_view;
-
-                // Recreate MSAA texture if needed
-                if self.sample_count > 1 {
-                    let (new_msaa, new_msaa_view) = Self::create_msaa_texture(
-                        &ctxt.device,
-                        current_size.width,
-                        current_size.height,
-                        self.surface_config.format,
-                        self.sample_count,
-                    );
-                    self.msaa_texture = Some(new_msaa);
-                    self.msaa_view = Some(new_msaa_view);
-                }
-
-                // Recreate readback texture
-                self.readback_texture = Self::create_readback_texture(
-                    &ctxt.device,
-                    current_size.width,
-                    current_size.height,
-                    self.surface_config.format,
-                );
-
-                let _ = self.out_events.send(WindowEvent::FramebufferSize(
-                    current_size.width,
-                    current_size.height,
-                ));
-            }
-
             // Process pending events from web callbacks
             let events: Vec<WindowEvent> = self.pending_events.borrow_mut().drain(..).collect();
+            arrived |= !events.is_empty();
             for event in events {
                 match &event {
                     WindowEvent::CursorPos(x, y, _) => {
                         self.cursor_pos = Some((*x, *y));
                     }
                     WindowEvent::MouseButton(button, action, _) => {
-                        self.button_states[*button as usize] = *action;
+                        self.held.set_button(*button, *action);
                     }
                     WindowEvent::Key(key, action, _) => {
-                        self.key_states[*key as usize] = *action;
+                        self.held.set_key(*key, *action);
                     }
-                    _ => {}
+                    other => self.note(other),
                 }
                 let _ = self.out_events.send(event);
             }
         }
+        arrived
     }
 
     /// Gets the current surface texture for rendering.
-    pub fn get_current_texture(&self) -> Option<wgpu::SurfaceTexture> {
+    pub fn get_current_texture(&mut self) -> Option<wgpu::SurfaceTexture> {
+        if self.suspended {
+            return None;
+        }
         let surface = self.surface.as_ref()?;
         match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Some(texture),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                // Reconfigure and retry once
-                let ctxt = Context::get();
-                surface.configure(&ctxt.device, &self.surface_config);
+                // The window may have changed size with no event saying so:
+                // take its size before reconfiguring, then retry once.
+                self.fit_to_window();
+                if !self.configure_surface() {
+                    return None;
+                }
+                let surface = self.surface.as_ref()?;
                 match surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(texture)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => Some(texture),
@@ -1542,7 +2061,7 @@ impl WgpuCanvas {
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyTextureInfo {
-                texture: &self.readback_texture,
+                texture: &self.readback_texture(),
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -1613,7 +2132,7 @@ impl WgpuCanvas {
 
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.readback_texture,
+                texture: &self.readback_texture(),
                 mip_level: 0,
                 origin: wgpu::Origin3d {
                     x: x as u32,
@@ -1768,6 +2287,18 @@ impl WgpuCanvas {
             .map_or(1.0, |window| window.scale_factor())
     }
 
+    /// The refresh rate of the display the window is on, in hertz, where the
+    /// system says.
+    pub fn refresh_rate(&self) -> Option<f32> {
+        let millihertz = self
+            .window
+            .as_ref()?
+            .current_monitor()?
+            .refresh_rate_millihertz()?;
+        #[allow(clippy::cast_precision_loss)]
+        Some(millihertz as f32 / 1000.0)
+    }
+
     /// Set the window title.
     pub fn set_title(&mut self, title: &str) {
         if let Some(window) = &self.window {
@@ -1788,19 +2319,69 @@ impl WgpuCanvas {
         }
     }
 
-    /// Show or hide the platform's on-screen keyboard.
+    /// What the platform's own text input reported, joined to the stream as
+    /// ordinary typing, so a field cannot tell a soft keyboard from a
+    /// hardware one; a composition goes beside it, as winit's does.
     ///
-    /// Android asks the activity (`show_soft_input`, working since
-    /// android-activity 0.6.1); iOS goes through the hidden UIKeyInput view in
-    /// `window::ios`, since winit has no IME support there. Desktop and web
-    /// no-op: hardware keyboards need no summoning and the browser manages
-    /// its own.
-    pub fn set_keyboard_visible(&self, visible: bool) {
+    /// The two reach egui a frame apart (typing is handled from the stream
+    /// at the next frame's start, a composition the frame it is polled), so a
+    /// composition that follows typing waits for the next poll, which keeps
+    /// a correction's deletes ahead of its new word.
+    fn feed_typed(&mut self) -> bool {
+        let mut typed: Vec<crate::event::Typed> = TYPED.with(|queue| queue.take());
+        let typing = |t: &crate::event::Typed| !matches!(t, crate::event::Typed::Ime(_));
+        if let Some(first) = typed.iter().position(typing) {
+            if let Some(after) = typed[first..].iter().position(|t| !typing(t)) {
+                let later = typed.split_off(first + after);
+                TYPED.with(|queue| {
+                    let mut queue = queue.borrow_mut();
+                    let newer = std::mem::replace(&mut *queue, later);
+                    queue.extend(newer);
+                });
+            }
+        }
+        let arrived = !typed.is_empty();
+        let tap = |out: &Sender<WindowEvent>, key: Key| {
+            for action in [Action::Press, Action::Release] {
+                let _ = out.send(WindowEvent::Key(key, action, Modifiers::empty()));
+            }
+        };
+        for typed in typed {
+            match typed {
+                crate::event::Typed::Text(text) => {
+                    for c in text.chars() {
+                        let _ = self.out_events.send(WindowEvent::Char(c));
+                    }
+                }
+                crate::event::Typed::Ime(event) => {
+                    TYPED_IME.with(|queue| queue.borrow_mut().push(event));
+                }
+                crate::event::Typed::Backspace => tap(&self.out_events, Key::Back),
+                crate::event::Typed::Delete => tap(&self.out_events, Key::Delete),
+                crate::event::Typed::Enter => tap(&self.out_events, Key::Return),
+            }
+        }
+        arrived
+    }
+
+    /// Raise the on-screen keyboard `input` asks for, or put it away.
+    ///
+    /// iOS goes through the hidden `UITextInput` view in `window::ios_text`,
+    /// since winit has no IME support there; the web through a hidden input
+    /// focused while typing; Android asks the activity (`show_soft_input`),
+    /// or the host's own view where one is set with
+    /// `set_android_text_input`. A desktop needs no summoning.
+    pub fn set_text_input(&self, input: Option<crate::event::TextInput>) {
         #[cfg(target_os = "android")]
         {
+            KEYBOARD_ASKED.with(|asked| asked.set(input.is_some()));
+            if let Some(show) = ANDROID_TEXT_INPUT.with(Cell::get) {
+                show(input);
+                return;
+            }
             ANDROID_APP.with(|app| {
                 if let Some(app) = &*app.borrow() {
-                    if visible {
+                    if input.is_some() {
                         app.show_soft_input(true);
                     } else {
                         app.hide_soft_input(false);
@@ -1810,18 +2391,102 @@ impl WgpuCanvas {
         }
         #[cfg(target_os = "ios")]
         if let Some(window) = &self.window {
-            super::ios::set_keyboard_visible(window, visible);
+            super::ios::set_text_input(window, input);
         }
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let _ = visible;
+        #[cfg(target_arch = "wasm32")]
+        super::web_text::set_text_input(input);
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
+        let _ = input;
+    }
+
+    /// The system's status bar over the window: its icons drawn for a dark
+    /// page (`Some(true)`, light icons), a light one (`Some(false)`), or as
+    /// the system's appearance says (`None`), and whether it is hidden.
+    ///
+    /// iOS only, through the window's view controller; elsewhere a no-op.
+    pub fn set_status_bar(&self, dark_page: Option<bool>, hidden: bool) {
+        #[cfg(target_os = "ios")]
+        if let Some(window) = &self.window {
+            use winit::platform::ios::{StatusBarStyle, WindowExtIOS};
+            window.set_preferred_status_bar_style(match dark_page {
+                None => StatusBarStyle::Default,
+                Some(true) => StatusBarStyle::LightContent,
+                Some(false) => StatusBarStyle::DarkContent,
+            });
+            window.set_prefers_status_bar_hidden(hidden);
+        }
+        #[cfg(not(target_os = "ios"))]
+        let _ = (dark_page, hidden);
     }
 
     /// Enter or leave borderless fullscreen on the current monitor.
     pub fn set_fullscreen(&self, fullscreen: bool) {
-        if let Some(window) = &self.window {
-            let mode = fullscreen.then(|| winit::window::Fullscreen::Borderless(None));
+        self.change_window(move |window| {
+            let mode = fullscreen.then_some(winit::window::Fullscreen::Borderless(None));
             window.set_fullscreen(mode);
+        });
+    }
+
+    /// Run `change` on the window inside a turn of its event loop where kiss3d
+    /// pumps one: winit on macOS drops an event raised while no handler is set,
+    /// and a resize or a focus change raised between pumps would be lost.
+    fn change_window(&self, change: impl FnOnce(&Window)) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        // A frame drawn inside a pump is in a turn of the loop already.
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        if EVENT_LOOP.with(|cell| cell.try_borrow_mut().is_ok()) {
+            with_active_loop(|_| change(window));
+            return;
         }
+        change(window);
+    }
+
+    /// Enter exclusive fullscreen on the current monitor, in its largest
+    /// video mode at the highest refresh rate, or leave fullscreen entirely.
+    /// Falls back to borderless where the platform offers no video modes, as
+    /// the web does.
+    pub fn set_exclusive_fullscreen(&self, exclusive: bool) {
+        self.change_window(move |window| {
+            if exclusive {
+                window.set_fullscreen(Some(exclusive_mode(window)));
+            } else {
+                window.set_fullscreen(None);
+            }
+        });
+    }
+}
+
+/// The current monitor's largest video mode at its highest refresh rate, or
+/// borderless where the platform offers no video modes, as the web does.
+fn exclusive_mode(window: &Window) -> winit::window::Fullscreen {
+    let mode = window.current_monitor().and_then(|monitor| {
+        monitor.video_modes().max_by_key(|mode| {
+            let size = mode.size();
+            (
+                u64::from(size.width) * u64::from(size.height),
+                mode.refresh_rate_millihertz(),
+            )
+        })
+    });
+    match mode {
+        Some(mode) => winit::window::Fullscreen::Exclusive(mode),
+        None => winit::window::Fullscreen::Borderless(None),
+    }
+}
+
+impl WgpuCanvas {
+    /// Maximize the window, or restore it.
+    pub fn set_maximized(&self, maximized: bool) {
+        self.change_window(move |window| window.set_maximized(maximized));
+    }
+
+    /// Whether the window is currently maximized.
+    pub fn is_maximized(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|window| window.is_maximized())
     }
 
     /// Whether the window is currently fullscreen.
@@ -1858,16 +2523,163 @@ impl WgpuCanvas {
         Vec::new()
     }
 
-    /// Set the cursor grabbing behaviour.
+    /// Composed text since the last call: winit's once `set_ime_allowed(true)`,
+    /// and the platform text input's while the keyboard is up.
+    pub fn take_ime_events(&self) -> Vec<crate::event::ImeEvent> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut mine: Vec<crate::event::ImeEvent> = {
+            let Some(window) = &self.window else {
+                return Vec::new();
+            };
+            let id = window.id();
+            IME_EVENTS.with(|events| {
+                let mut events = events.borrow_mut();
+                let (mine, others): (Vec<_>, Vec<_>) =
+                    events.drain(..).partition(|(window, _)| *window == id);
+                *events = others;
+                mine.into_iter().map(|(_, event)| event).collect()
+            })
+        };
+        #[cfg(target_arch = "wasm32")]
+        let mut mine = Vec::new();
+        mine.extend(TYPED_IME.with(|queue| queue.take()));
+        mine
+    }
+
+    /// Let the platform compose text through its input method. Not on Android
+    /// or iOS, where winit's switch is the on-screen keyboard itself (on iOS
+    /// it makes winit's `UIKeyInput` view first responder), which
+    /// [`set_text_input`](Self::set_text_input) shows with focus.
+    pub fn set_ime_allowed(&self, allowed: bool) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(window) = &self.window {
+            window.set_ime_allowed(allowed);
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let _ = allowed;
+    }
+
+    /// The window's width and height and NativeActivity's content rect,
+    /// `[left, top, right, bottom]`, in pixels.
+    #[cfg(target_os = "android")]
+    fn android_content(&self) -> Option<(i32, i32, [i32; 4])> {
+        let size = self.window.as_ref()?.inner_size();
+        let content = ANDROID_APP.with(|app| app.borrow().as_ref().map(|a| a.content_rect()))?;
+        Some((
+            size.width as i32,
+            size.height as i32,
+            [content.left, content.top, content.right, content.bottom],
+        ))
+    }
+
+    /// How many pixels of the window the on-screen keyboard covers, from the
+    /// bottom; zero with it down, and zero everywhere but Android and iOS.
+    pub fn keyboard_height(&self) -> f32 {
+        #[cfg(target_os = "android")]
+        {
+            let Some((_, height, [_, _, _, bottom])) = self.android_content() else {
+                return 0.0;
+            };
+            android_keyboard(height, height - bottom)
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let Some(window) = &self.window else {
+                return 0.0;
+            };
+            (super::ios::keyboard_height(window) * window.scale_factor()) as f32
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            0.0
+        }
+    }
+
+    /// `[left, top, right, bottom]` insets in pixels; zero on a desktop and
+    /// the web.
+    pub fn safe_area(&self) -> [f32; 4] {
+        // What the content rect leaves uncovered, the bar's share alone at the
+        // bottom: the keyboard is `keyboard_height`'s.
+        #[cfg(target_os = "android")]
+        {
+            let Some((width, height, [left, top, right, bottom])) = self.android_content() else {
+                return [0.0; 4];
+            };
+            let covered = height - bottom;
+            // Read here too, so the bar's share is learnt whether or not the
+            // app asks for the keyboard's.
+            let bar = covered - android_keyboard(height, covered) as i32;
+            [left, top, width - right, bar].map(|inset| inset.max(0) as f32)
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let Some(window) = &self.window else {
+                return [0.0; 4];
+            };
+            let scale = window.scale_factor();
+            super::ios::safe_area(window).map(|points| (points * scale) as f32)
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            [0.0; 4]
+        }
+    }
+
+    /// How much larger than standard the reader asked their text to be: iOS
+    /// Dynamic Type today, and 1.0 on every platform not yet asked.
+    pub fn text_scale(&self) -> f32 {
+        #[cfg(target_os = "ios")]
+        {
+            super::ios::text_scale()
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            1.0
+        }
+    }
+
+    /// Hold the cursor for mouse-look: kept inside the window where the
+    /// system allows that, else locked in place (macOS, the web). While it is
+    /// held the mouse's raw motion arrives as [`WindowEvent::MouseMotion`],
+    /// which keeps counting at the window's edge.
     pub fn set_cursor_grab(&self, grab: bool) {
         use winit::window::CursorGrabMode;
-        let mode = if grab {
-            CursorGrabMode::Confined
-        } else {
-            CursorGrabMode::None
+        let Some(window) = &self.window else {
+            return;
         };
+        let held = if grab {
+            window
+                .set_cursor_grab(CursorGrabMode::Confined)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Locked))
+                .is_ok()
+        } else {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            false
+        };
+        self.cursor_held.set(held);
+    }
+
+    /// Whether a grab holds the cursor, so its motion arrives raw.
+    pub fn is_cursor_held(&self) -> bool {
+        self.cursor_held.get()
+    }
+
+    /// Where the text being composed sits, in physical pixels, so the system's
+    /// candidate window opens beside it rather than in a corner.
+    pub fn set_ime_cursor_area(&self, x: f64, y: f64, width: f64, height: f64) {
+        #[cfg(target_os = "ios")]
         if let Some(window) = &self.window {
-            let _ = window.set_cursor_grab(mode);
+            super::ios::set_caret(window, x, y, width, height);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(window) = &self.window {
+            super::web_text::set_caret(window, x, y, width, height);
+        }
+        if let Some(window) = &self.window {
+            window.set_ime_cursor_area(
+                winit::dpi::PhysicalPosition::new(x, y),
+                winit::dpi::PhysicalSize::new(width, height),
+            );
         }
     }
 
@@ -1885,28 +2697,102 @@ impl WgpuCanvas {
         }
     }
 
+    /// Set the shape the pointer takes over this window.
+    pub fn set_cursor_icon(&self, icon: winit::window::CursorIcon) {
+        if let Some(window) = &self.window {
+            window.set_cursor(icon);
+        }
+    }
+
     /// Hide the window.
     pub fn hide(&mut self) {
-        if let Some(window) = &self.window {
-            window.set_visible(false);
-        }
+        self.change_window(|window| window.set_visible(false));
     }
 
     /// Show the window.
     pub fn show(&mut self) {
-        if let Some(window) = &self.window {
-            window.set_visible(true);
-        }
+        self.change_window(|window| window.set_visible(true));
     }
 
     /// The state of a mouse button.
     pub fn get_mouse_button(&self, button: MouseButton) -> Action {
-        self.button_states[button as usize]
+        self.held.button(button)
     }
 
     /// The state of a key.
     pub fn get_key(&self, key: Key) -> Action {
-        self.key_states[key as usize]
+        self.held.key(key)
+    }
+
+    /// What an event changes in what the canvas holds besides keys and
+    /// buttons: losing focus lets go of everything, a pointer outside has no
+    /// position.
+    fn note(&mut self, event: &WindowEvent) {
+        match event {
+            WindowEvent::Focus(false) => self.let_go(),
+            WindowEvent::CursorEnter(false) => self.cursor_pos = None,
+            _ => {}
+        }
+    }
+
+    /// Releases everything still held, which no event will once the window
+    /// has lost focus: winit sends no releases on macOS, Wayland or the web.
+    fn let_go(&mut self) {
+        self.modifiers_state = ModifiersState::default();
+        for release in self.held.let_go() {
+            let _ = self.out_events.send(release);
+        }
+    }
+}
+
+/// The keys and mouse buttons held down, as their events left them.
+#[derive(Default)]
+struct Held {
+    keys: BTreeSet<Key>,
+    buttons: BTreeSet<MouseButton>,
+}
+
+fn held_state<T: Ord>(held: &BTreeSet<T>, item: &T) -> Action {
+    if held.contains(item) {
+        Action::Press
+    } else {
+        Action::Release
+    }
+}
+
+fn hold<T: Ord>(held: &mut BTreeSet<T>, item: T, action: Action) {
+    match action {
+        Action::Press => held.insert(item),
+        Action::Release => held.remove(&item),
+    };
+}
+
+impl Held {
+    fn key(&self, key: Key) -> Action {
+        held_state(&self.keys, &key)
+    }
+
+    fn button(&self, button: MouseButton) -> Action {
+        held_state(&self.buttons, &button)
+    }
+
+    fn set_key(&mut self, key: Key, action: Action) {
+        hold(&mut self.keys, key, action);
+    }
+
+    fn set_button(&mut self, button: MouseButton, action: Action) {
+        hold(&mut self.buttons, button, action);
+    }
+
+    /// A release for each thing held, leaving nothing held.
+    fn let_go(&mut self) -> Vec<WindowEvent> {
+        let buttons = std::mem::take(&mut self.buttons)
+            .into_iter()
+            .map(|button| WindowEvent::MouseButton(button, Action::Release, Modifiers::empty()));
+        let keys = std::mem::take(&mut self.keys)
+            .into_iter()
+            .map(|key| WindowEvent::Key(key, Action::Release, Modifiers::empty()));
+        buttons.chain(keys).collect()
     }
 }
 
@@ -1927,10 +2813,9 @@ fn translate_keyboard_input(
     ];
 
     if action == Action::Press {
-        // Prefer winit's `text` field: it is `None` when the keypress shouldn't
-        // produce text (e.g. Ctrl+A), so it naturally suppresses unwanted text
-        // input from shortcuts. Fall back to the logical key's character form
-        // for platforms or events where `text` is not populated.
+        // Prefer winit's `text` field, falling back to the logical key's
+        // character form where it is not populated. A shortcut's letter is
+        // dropped by `stamped`, once the modifiers are known.
         let chars = text.or_else(|| match logical_key {
             winit::keyboard::Key::Character(s) => Some(s.as_str()),
             _ => None,
@@ -1943,6 +2828,22 @@ fn translate_keyboard_input(
     }
 
     events
+}
+
+/// Whether a key pressed under `modifiers` is a shortcut, whose letter is not
+/// typed. winit has already taken AltGr out of Control on Windows.
+fn is_shortcut(modifiers: Modifiers) -> bool {
+    modifiers.intersects(Modifiers::Control | Modifiers::Super)
+}
+
+/// `event` as it leaves under `modifiers`, or nothing for a shortcut's letter:
+/// on macOS winit's `text` still holds the `c` of ⌘C.
+#[cfg(not(target_arch = "wasm32"))]
+fn stamped(event: WindowEvent, modifiers: Modifiers) -> Option<WindowEvent> {
+    if matches!(event, WindowEvent::Char(_)) && is_shortcut(modifiers) {
+        return None;
+    }
+    Some(event.with_modifiers(modifiers))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1978,7 +2879,26 @@ fn translate_mouse_button(button: winit::event::MouseButton) -> MouseButton {
         winit::event::MouseButton::Left => MouseButton::Button1,
         winit::event::MouseButton::Right => MouseButton::Button2,
         winit::event::MouseButton::Middle => MouseButton::Button3,
-        _ => MouseButton::Button4,
+        winit::event::MouseButton::Back => MouseButton::Button4,
+        winit::event::MouseButton::Forward => MouseButton::Button5,
+        winit::event::MouseButton::Other(_) => MouseButton::Button6,
+    }
+}
+
+/// The key a press names: its place on the keyboard, or what it means where
+/// the platform gives it no place. Android's Back has no physical code;
+/// winit names it only as the logical `BrowserBack`, and a script waiting for
+/// the back key would otherwise never hear it.
+#[cfg(not(target_arch = "wasm32"))]
+fn pressed_key(physical_key: PhysicalKey, logical_key: &winit::keyboard::Key) -> Key {
+    use winit::keyboard::{Key as WinitKey, NamedKey};
+    match translate_key(physical_key) {
+        Key::Unknown => match logical_key {
+            WinitKey::Named(NamedKey::BrowserBack) => Key::NavigateBackward,
+            WinitKey::Named(NamedKey::BrowserForward) => Key::NavigateForward,
+            _ => Key::Unknown,
+        },
+        key => key,
     }
 }
 
@@ -2127,6 +3047,10 @@ fn translate_key(physical_key: PhysicalKey) -> Key {
             KeyCode::Copy => Key::Copy,
             KeyCode::Paste => Key::Paste,
             KeyCode::Cut => Key::Cut,
+            KeyCode::CapsLock => Key::Capital,
+            KeyCode::IntlRo => Key::AbntC1,
+            KeyCode::ContextMenu => Key::Apps,
+            KeyCode::NumpadEqual => Key::NumpadEquals,
             _ => Key::Unknown,
         }
     } else {
@@ -2146,7 +3070,7 @@ trait WebModifiers {
 /// Builds a mask from a `getModifierState`-style query.
 ///
 /// See <https://developer.mozilla.org/en-US/docs/Web/API/KeyboardEvent/getModifierState>.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 fn web_modifiers(state: impl Fn(&str) -> bool) -> Modifiers {
     let mut res = Modifiers::empty();
     if state("Shift") {
@@ -2193,6 +3117,32 @@ impl WebModifiers for web_sys::TouchEvent {
     }
 }
 
+/// Where a pointer event landed on the canvas, in canvas pixels.
+#[cfg(target_arch = "wasm32")]
+fn canvas_point(canvas: &web_sys::HtmlCanvasElement, event: &web_sys::MouseEvent) -> (f64, f64) {
+    canvas_point_at(
+        canvas,
+        f64::from(event.client_x()),
+        f64::from(event.client_y()),
+    )
+}
+
+/// A page position on the canvas, in canvas pixels: the CSS offset from its
+/// corner, scaled by how much the canvas is stretched.
+#[cfg(target_arch = "wasm32")]
+fn canvas_point_at(
+    canvas: &web_sys::HtmlCanvasElement,
+    client_x: f64,
+    client_y: f64,
+) -> (f64, f64) {
+    let rect = canvas.get_bounding_client_rect();
+    let css_x = client_x - rect.left();
+    let css_y = client_y - rect.top();
+    let scale_x = canvas.width() as f64 / rect.width();
+    let scale_y = canvas.height() as f64 / rect.height();
+    (css_x * scale_x, css_y * scale_y)
+}
+
 #[cfg(target_arch = "wasm32")]
 fn translate_web_mouse_button(button: i16) -> MouseButton {
     match button {
@@ -2205,7 +3155,42 @@ fn translate_web_mouse_button(button: i16) -> MouseButton {
     }
 }
 
+/// Whether the browser runs on an Apple platform, where ⌘ is the command
+/// key. A page can only tell from the user agent; iPadOS reports itself as a
+/// Mac, which is right, since its keyboards carry ⌘ too.
 #[cfg(target_arch = "wasm32")]
+pub(crate) fn apple_platform() -> bool {
+    thread_local! {
+        static APPLE: bool = web_sys::window()
+            .and_then(|w| w.navigator().user_agent().ok())
+            .is_some_and(|ua| ua.contains("Mac"));
+    }
+    APPLE.with(|apple| *apple)
+}
+
+thread_local! {
+    /// Keys pressed while ⌘ was held on an Apple platform. macOS never sends
+    /// their keyup, so their release is synthesized when ⌘ goes up.
+    #[cfg(target_arch = "wasm32")]
+    static SUPER_HELD_KEYS: RefCell<Vec<Key>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_arch = "wasm32")]
+fn is_modifier_key(key: Key) -> bool {
+    matches!(
+        key,
+        Key::LShift
+            | Key::RShift
+            | Key::LControl
+            | Key::RControl
+            | Key::LAlt
+            | Key::RAlt
+            | Key::LWin
+            | Key::RWin
+    )
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
 fn translate_web_key(code: &str) -> Key {
     match code {
         "Digit1" => Key::Key1,
@@ -2307,6 +3292,51 @@ fn translate_web_key(code: &str) -> Key {
         "Semicolon" => Key::Semicolon,
         "Slash" => Key::Slash,
         "Tab" => Key::Tab,
+        "F13" => Key::F13,
+        "F14" => Key::F14,
+        "F15" => Key::F15,
+        "F16" => Key::F16,
+        "F17" => Key::F17,
+        "F18" => Key::F18,
+        "F19" => Key::F19,
+        "F20" => Key::F20,
+        "F21" => Key::F21,
+        "F22" => Key::F22,
+        "F23" => Key::F23,
+        "F24" => Key::F24,
+        "CapsLock" => Key::Capital,
+        "ScrollLock" => Key::Scroll,
+        "PrintScreen" => Key::Snapshot,
+        "Pause" => Key::Pause,
+        "IntlBackslash" => Key::OEM102,
+        "IntlYen" => Key::Yen,
+        "IntlRo" => Key::AbntC1,
+        "ContextMenu" => Key::Apps,
+        "NumpadEqual" => Key::NumpadEquals,
+        "NumpadComma" => Key::NumpadComma,
+        "MediaPlayPause" => Key::PlayPause,
+        "MediaStop" => Key::MediaStop,
+        "MediaTrackNext" => Key::NextTrack,
+        "MediaTrackPrevious" => Key::PrevTrack,
+        "MediaSelect" => Key::MediaSelect,
+        "AudioVolumeMute" => Key::Mute,
+        "AudioVolumeDown" => Key::VolumeDown,
+        "AudioVolumeUp" => Key::VolumeUp,
+        "BrowserBack" => Key::NavigateBackward,
+        "BrowserForward" => Key::NavigateForward,
+        "BrowserHome" => Key::WebHome,
+        "BrowserRefresh" => Key::WebRefresh,
+        "BrowserSearch" => Key::WebSearch,
+        "LaunchMail" => Key::Mail,
+        "Power" => Key::Power,
+        "Sleep" => Key::Sleep,
+        "WakeUp" => Key::Wake,
+        "KanaMode" => Key::Kana,
+        "Convert" => Key::Convert,
+        "NonConvert" => Key::NoConvert,
+        "Copy" => Key::Copy,
+        "Paste" => Key::Paste,
+        "Cut" => Key::Cut,
         _ => Key::Unknown,
     }
 }
@@ -2314,7 +3344,89 @@ fn translate_web_key(code: &str) -> Key {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+    use winit::dpi::LogicalSize;
     use winit::keyboard::{Key as WinitKey, NamedKey, SmolStr};
+
+    #[test]
+    fn the_pointer_leaving_and_entering_the_window_is_told() {
+        let window = winit::window::WindowId::dummy();
+        let device_id = winit::event::DeviceId::dummy();
+        collect_window_event(window, WinitWindowEvent::CursorLeft { device_id });
+        collect_window_event(window, WinitWindowEvent::CursorEntered { device_id });
+        let pending = PENDING_WINDOW_EVENTS
+            .with(|storage| storage.borrow_mut().remove(&window).unwrap_or_default());
+        let told: Vec<bool> = pending
+            .iter()
+            .filter_map(|event| match event {
+                PendingEvent::WindowEvent(WindowEvent::CursorEnter(inside)) => Some(*inside),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [false, true]);
+    }
+
+    #[test]
+    fn the_system_turning_dark_and_light_is_told() {
+        use winit::window::Theme;
+        let window = winit::window::WindowId::dummy();
+        collect_window_event(window, WinitWindowEvent::ThemeChanged(Theme::Dark));
+        collect_window_event(window, WinitWindowEvent::ThemeChanged(Theme::Light));
+        let pending = PENDING_WINDOW_EVENTS
+            .with(|storage| storage.borrow_mut().remove(&window).unwrap_or_default());
+        let told: Vec<bool> = pending
+            .iter()
+            .filter_map(|event| match event {
+                PendingEvent::WindowEvent(WindowEvent::DarkMode(dark)) => Some(*dark),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [true, false]);
+    }
+
+    #[test]
+    fn losing_focus_releases_every_held_key_and_button_once() {
+        let mut held = Held::default();
+        held.set_key(Key::W, Action::Press);
+        held.set_key(Key::LWin, Action::Press);
+        held.set_key(Key::A, Action::Press);
+        held.set_key(Key::A, Action::Release);
+        held.set_button(MouseButton::Button1, Action::Press);
+
+        let released = held.let_go();
+        assert_eq!(released.len(), 3, "{released:?}");
+        assert!(released.iter().all(|event| matches!(
+            event,
+            WindowEvent::Key(_, Action::Release, _)
+                | WindowEvent::MouseButton(_, Action::Release, _)
+        )));
+        assert_eq!(held.key(Key::W), Action::Release);
+        assert_eq!(held.key(Key::LWin), Action::Release);
+        assert_eq!(held.button(MouseButton::Button1), Action::Release);
+        assert!(
+            held.let_go().is_empty(),
+            "a second loss has nothing to release"
+        );
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn a_window_too_big_for_its_monitor_restores_to_what_the_monitor_holds() {
+        let laptop = LogicalSize::new(1512.0, 982.0);
+        assert!(held_size(LogicalSize::new(1280.0, 800.0), laptop).is_none());
+        assert_eq!(
+            held_size(LogicalSize::new(1600.0, 1000.0), laptop),
+            Some(laptop)
+        );
+        assert_eq!(
+            held_size(LogicalSize::new(1400.0, 1080.0), laptop),
+            Some(LogicalSize::new(1400.0, 982.0)),
+            "only the side that does not fit is cut"
+        );
+        assert!(
+            held_size(LogicalSize::new(1600.0, 1000.0), LogicalSize::new(0.0, 0.0)).is_none(),
+            "a monitor that reports no size leaves the window as asked"
+        );
+    }
 
     fn char_events(events: &[PendingEvent]) -> Vec<char> {
         events
@@ -2324,6 +3436,120 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A height first seen with the keyboard asked for borrows the bar's share
+    /// from the height before it, so a turn while typing is not all bar.
+    #[test]
+    fn a_rotation_while_typing_still_reads_the_keyboard() {
+        assert_eq!(android_keyboard(1920, 60), 0.0, "upright, the bar alone");
+        KEYBOARD_ASKED.with(|asked| asked.set(true));
+        assert_eq!(android_keyboard(1920, 660), 600.0);
+        assert_eq!(
+            android_keyboard(1080, 460),
+            400.0,
+            "turned with the keyboard up, the cover is not all bar"
+        );
+        KEYBOARD_ASKED.with(|asked| asked.set(false));
+        assert_eq!(android_keyboard(1080, 60), 0.0, "down again");
+        assert_eq!(
+            android_keyboard(1920, 660),
+            600.0,
+            "and the first height is remembered"
+        );
+    }
+
+    /// The navigation bar covers the window whether or not the keyboard is up,
+    /// so the first cover seen at a height is taken as the bar alone and only
+    /// what a later one adds is the keyboard.
+    #[test]
+    fn the_android_keyboard_is_what_covers_more_than_the_navigation_bar() {
+        // 1080-tall window whose navigation bar takes the bottom 60.
+        assert_eq!(android_keyboard(1080, 60), 0.0, "the bar alone is not it");
+        assert_eq!(android_keyboard(1080, 660), 600.0, "the keyboard is up");
+        assert_eq!(android_keyboard(1080, 60), 0.0, "and down again");
+        // A rotation: the new height is measured from scratch, so its first
+        // cover is the bar again rather than 600 pixels of phantom keyboard.
+        assert_eq!(android_keyboard(1920, 40), 0.0);
+        assert_eq!(android_keyboard(1920, 440), 400.0);
+    }
+
+    /// The editor's chords are punctuation and function keys, and both
+    /// backends read the physical code, so a shifted `\` is still `Backslash`.
+    #[test]
+    fn a_chord_key_arrives_as_its_physical_code() {
+        for (code, web, want) in [
+            (KeyCode::Backslash, "Backslash", Key::Backslash),
+            (KeyCode::Comma, "Comma", Key::Comma),
+            (KeyCode::Equal, "Equal", Key::Equals),
+            (KeyCode::Slash, "Slash", Key::Slash),
+            (KeyCode::F5, "F5", Key::F5),
+        ] {
+            assert_eq!(translate_key(PhysicalKey::Code(code)), want);
+            assert_eq!(translate_web_key(web), want);
+        }
+    }
+
+    /// Android's Back has no physical code, only the logical `BrowserBack`:
+    /// it arrives as the back key all the same. A key with a code keeps it.
+    #[test]
+    fn a_key_with_no_code_arrives_as_what_it_means() {
+        let unnamed = PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::Android(4));
+        assert_eq!(
+            pressed_key(unnamed, &WinitKey::Named(NamedKey::BrowserBack)),
+            Key::NavigateBackward
+        );
+        assert_eq!(
+            pressed_key(unnamed, &WinitKey::Named(NamedKey::Shift)),
+            Key::Unknown
+        );
+        assert_eq!(
+            pressed_key(
+                PhysicalKey::Code(KeyCode::KeyA),
+                &WinitKey::Named(NamedKey::BrowserBack)
+            ),
+            Key::A
+        );
+    }
+
+    /// Both keys reach the event as themselves. Folding them into one command
+    /// modifier is the egui layer's job, in `egui_modifiers`.
+    #[test]
+    fn control_and_super_both_reach_the_event() {
+        let held = translate_modifiers(ModifiersState::SUPER | ModifiersState::SHIFT);
+        assert!(held.contains(Modifiers::Super) && held.contains(Modifiers::Shift));
+        assert!(translate_modifiers(ModifiersState::CONTROL).contains(Modifiers::Control));
+        let web = web_modifiers(|key| key == "Meta" || key == "Shift");
+        assert!(web.contains(Modifiers::Super) && web.contains(Modifiers::Shift));
+    }
+
+    #[test]
+    fn a_shortcut_types_no_letter_and_still_reaches_the_keys() {
+        for held in [
+            Modifiers::Super,
+            Modifiers::Control,
+            Modifiers::Super | Modifiers::Shift,
+        ] {
+            assert!(stamped(WindowEvent::Char('c'), held).is_none());
+            let key = stamped(
+                WindowEvent::Key(Key::C, Action::Press, Modifiers::empty()),
+                held,
+            );
+            assert!(matches!(
+                key,
+                Some(WindowEvent::Key(Key::C, Action::Press, mask)) if mask == held
+            ));
+        }
+    }
+
+    #[test]
+    fn shift_and_option_still_type() {
+        for held in [Modifiers::empty(), Modifiers::Shift, Modifiers::Alt] {
+            assert!(matches!(
+                stamped(WindowEvent::Char('c'), held),
+                Some(WindowEvent::Char('c'))
+            ));
+        }
     }
 
     // Regression test for https://github.com/dimforge/kiss3d/issues/380:
@@ -2387,5 +3613,53 @@ mod tests {
         let logical = WinitKey::Character(SmolStr::new("z"));
         let press = translate_keyboard_input(Key::Z, Action::Press, &logical, None);
         assert_eq!(char_events(&press), vec!['z']);
+    }
+}
+
+/// The canvas's size in device pixels from its own layout. Winit learns the
+/// size from a `ResizeObserver`, which the browser delivers only when it next
+/// paints the page, and `inner_size` is zero until then; a page it has not
+/// painted yet has laid the canvas out all the same. The first frames went
+/// to a 1 by 1 surface before this, and a browser given a 1 by 1 present had
+/// nothing to paint again, so a page nothing touched stayed on the clear
+/// colour until the pointer moved (2026-10-20).
+#[cfg(target_arch = "wasm32")]
+fn canvas_layout_size(window: &winit::window::Window) -> Option<winit::dpi::PhysicalSize<u32>> {
+    use winit::platform::web::WindowExtWebSys;
+    let canvas = window.canvas()?;
+    let scale = window.scale_factor();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let width = (f64::from(canvas.client_width()) * scale).round() as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let height = (f64::from(canvas.client_height()) * scale).round() as u32;
+    (width > 0 && height > 0).then_some(winit::dpi::PhysicalSize::new(width, height))
+}
+
+/// The device pixels the window's surface covers. iOS's `inner_size` is the
+/// safe area; the surface covers the whole window, which `outer_size` is.
+fn drawable_size(window: &winit::window::Window) -> winit::dpi::PhysicalSize<u32> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        measured_size(window)
+    }
+    #[cfg(target_os = "ios")]
+    {
+        window.outer_size()
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+    {
+        window.inner_size()
+    }
+}
+
+/// What winit says the window is, or what the canvas measures while winit has
+/// not heard from its observer yet.
+#[cfg(target_arch = "wasm32")]
+fn measured_size(window: &winit::window::Window) -> winit::dpi::PhysicalSize<u32> {
+    let size = window.inner_size();
+    if size.width > 0 && size.height > 0 {
+        size
+    } else {
+        canvas_layout_size(window).unwrap_or(size)
     }
 }

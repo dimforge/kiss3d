@@ -21,6 +21,7 @@ use crate::resource::{
     FramebufferManager, MaterialManager2d, MeshManager2d, RenderTarget, Texture, TextureManager,
 };
 use crate::scene::SceneNode3d;
+#[cfg(feature = "text")]
 use crate::text::TextRenderer;
 use crate::window::canvas::CanvasSetup;
 use crate::window::{Canvas, NumSamples};
@@ -42,15 +43,33 @@ pub(super) static DEFAULT_HEIGHT: u32 = 600u32;
 /// shadow sharpness against the per-frame cost of clearing/rasterizing the atlas
 /// (a point light alone uses six faces); raise it with
 /// [`Window::set_shadow_resolution`] for crisper shadows, lower it to save memory
-/// and fill (the atlas is `resolution² × MAX_SHADOW_VIEWS`).
+/// and fill (the atlas is `resolution² × views`, see [`Window::set_shadow_atlas_layers`]).
 pub(super) static DEFAULT_SHADOW_RESOLUTION: u32 = 2048u32;
 
 /// Structure representing a window and a 3D scene.
 ///
 /// This is the main interface with the 3d engine.
+/// The single-sample film copy a screen-reading 2D material samples.
+pub(super) struct ScreenCopy2d {
+    pub(super) view: wgpu::TextureView,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) generation: u64,
+}
+
 pub struct Window {
     pub(super) events: Rc<Receiver<WindowEvent>>,
     pub(super) unhandled_events: Rc<RefCell<Vec<WindowEvent>>>,
+    /// Whether the poll that closes `handle_events` queued events `events()`
+    /// has not read yet. `wait_events` answers at once while it is set: the
+    /// window system only reports what arrives after them.
+    pub(super) events_queued: bool,
+    /// Whether the app pumps through [`Window::wait_events_drawing`], so
+    /// `render` only reads what that pump heard.
+    pub(super) pumped_by_app: bool,
+    pub(super) ime_events: Rc<RefCell<Vec<crate::event::ImeEvent>>>,
+    /// Made on the first frame a material asks; remade when the film resizes.
+    pub(super) screen_2d: Option<ScreenCopy2d>,
     pub(super) ambient_intensity: f32,
     pub(super) ambient_color: Color,
     pub(super) fog: crate::light::Fog,
@@ -59,6 +78,7 @@ pub struct Window {
     pub(super) point_renderer_2d: PointRenderer2d,
     pub(super) point_renderer: PointRenderer3d,
     pub(super) polyline_renderer: PolylineRenderer3d,
+    #[cfg(feature = "text")]
     pub(super) text_renderer: TextRenderer,
     pub(super) framebuffer_manager: FramebufferManager,
     /// Real-time shadow mapper for the rasterization pipeline.
@@ -76,6 +96,10 @@ pub struct Window {
     /// supports compute + fragment storage buffers; otherwise stays `None` and the
     /// object material falls back to the fixed 8-light path).
     pub(super) clustered: Option<crate::builtin::clustered::Clustered>,
+    /// Clusters along screen X, screen Y and view depth for clustered lighting.
+    pub(super) cluster_grid: [u32; 3],
+    /// Lights one cluster records.
+    pub(super) max_lights_per_cluster: u32,
     /// Reflection probes (localized parallax-corrected environment maps). Created
     /// on first probe registration; `None` means no probes.
     pub(super) reflection_probes: Option<crate::renderer::ReflectionProbes>,
@@ -83,10 +107,8 @@ pub struct Window {
     pub(super) probe_capture: Option<crate::renderer::ProbeCapture>,
     /// Probe indices queued for a runtime scene capture next frame.
     pub(super) pending_probe_captures: Vec<usize>,
-    /// Render-layer mask used when capturing reflection probes. Defaults to all
-    /// layers; set it to exclude dynamic objects (which SSR reflects more
-    /// accurately) so a single-point probe doesn't distort nearby geometry.
-    pub(super) reflection_capture_layers: u32,
+    /// Cube-face size of a probe capture and width of every probe map.
+    pub(super) reflection_probe_size: u32,
     /// Screen-space reflections (created on first enable when the backend supports
     /// it; stays `None` / inactive on WebGL2).
     pub(super) ssr: Option<crate::renderer::Ssr>,
@@ -102,11 +124,21 @@ pub struct Window {
     /// Single-sample OIT targets for the planar-reflector capture pass, so
     /// transparent surfaces appear in mirrors. Created on first use.
     pub(super) reflector_oit: Option<crate::renderer::ReflectorOit>,
+    /// The refraction snapshot of a reflector whose target is not viewport-sized.
+    pub(super) reflector_transmission: Option<crate::renderer::Transmission>,
     pub(super) post_process_render_target: RenderTarget,
     /// Second LDR target, paired with `post_process_render_target` as ping-pong
     /// buffers when chaining more than one post-processing effect: each effect reads
     /// one and writes the other, and the last writes the final frame.
     pub(super) post_process_render_target_b: RenderTarget,
+    /// The same pair at [`HDR_FORMAT`](crate::post_processing::HDR_FORMAT), for a
+    /// chain that runs on the film before bloom and the tonemap rather than on the
+    /// LDR image after them. Made the first frame such a chain is passed, so a run
+    /// that never passes one allocates neither.
+    pub(super) film_render_targets: Option<(RenderTarget, RenderTarget)>,
+    /// The multisampled scene depth resolved for a chain whose effect reads it.
+    /// Made the first frame one asks.
+    pub(super) scene_depth: Option<crate::post_processing::SceneDepth>,
     /// Offscreen render target used when the window is hidden, so `snap` and
     /// recording work without a presentable surface. Created on first use.
     pub(super) offscreen_output_target: Option<RenderTarget>,
@@ -116,10 +148,18 @@ pub struct Window {
     /// Whether the window is hidden. Hidden windows render offscreen.
     pub(super) hidden: bool,
     pub(super) should_close: bool,
-    /// `true` until the first surface texture has been successfully acquired.
-    /// While set, frame acquisition retries (pumping window events) instead of
-    /// skipping, so a freshly created window reliably renders its first frame.
+    /// `true` until the first surface texture has been acquired, or the wait
+    /// for one ran out. While set, frame acquisition retries (pumping window
+    /// events) instead of skipping, so a freshly created window reliably
+    /// renders its first frame.
     pub(super) first_frame: bool,
+    /// Set by [`Window::set_surface_refused`]: no frame is handed out.
+    pub(super) surface_refused: bool,
+    /// Set by [`Window::set_readback_on_ask`]: a frame is copied for `snap`
+    /// only when [`Window::keep_next_frame`] asked, which `readback_asked`
+    /// holds until the next frame is drawn.
+    pub(super) readback_on_ask: bool,
+    pub(super) readback_asked: bool,
     pub(super) close_key: Option<Key>,
     pub(super) close_modifiers: Option<Modifiers>,
     /// Per-step timings of the most recently rendered frame, for the active
@@ -325,15 +365,20 @@ impl Window {
 
     /// Sets the cursor grabbing behaviour.
     ///
-    /// If cursor grabbing is enabled, the cursor is prevented from leaving the window.
+    /// A grabbed cursor is kept inside the window where the system allows
+    /// that, else locked in place (macOS, the web). While it is held the
+    /// mouse's raw motion arrives as [`WindowEvent::MouseMotion`].
     ///
     /// # Arguments
     /// * `grab` - `true` to enable cursor grabbing, `false` to disable it
-    ///
-    /// # Platform-specific
-    /// Does nothing on web platforms.
     pub fn set_cursor_grab(&self, grab: bool) {
         self.canvas.set_cursor_grab(grab);
+    }
+
+    /// Whether a grab holds the cursor, so its motion arrives as
+    /// [`WindowEvent::MouseMotion`]: false where no grab mode was available.
+    pub fn is_cursor_held(&self) -> bool {
+        self.canvas.is_cursor_held()
     }
 
     /// Enters or leaves borderless fullscreen on the current monitor.
@@ -341,13 +386,51 @@ impl Window {
         self.canvas.set_fullscreen(fullscreen);
     }
 
-    /// Shows or hides the platform's on-screen keyboard.
+    /// Enters exclusive fullscreen, the current monitor's largest video mode
+    /// at its highest refresh rate, or leaves fullscreen entirely: passing
+    /// `false` also leaves the borderless fullscreen of [`Self::set_fullscreen`].
     ///
     /// # Platform-specific
-    /// Android and iOS summon the system keyboard; typed text then arrives as
-    /// ordinary `Char`/`Key` events. Desktop and web are no-ops.
-    pub fn set_keyboard_visible(&self, visible: bool) {
-        self.canvas.set_keyboard_visible(visible);
+    /// Where the platform offers no video modes, as on the web, this is
+    /// borderless fullscreen.
+    pub fn set_exclusive_fullscreen(&self, exclusive: bool) {
+        self.canvas.set_exclusive_fullscreen(exclusive);
+    }
+
+    /// Maximizes the window, or restores it.
+    pub fn set_maximized(&self, maximized: bool) {
+        self.canvas.set_maximized(maximized);
+    }
+
+    /// Whether the window is currently maximized.
+    pub fn is_maximized(&self) -> bool {
+        self.canvas.is_maximized()
+    }
+
+    /// Raises the on-screen keyboard `input` asks for, or puts it away
+    /// with `None`.
+    ///
+    /// # Platform-specific
+    /// Android and iOS summon the system keyboard of the kind `input` names,
+    /// its Return key labelled as it asks; the web focuses a hidden input
+    /// with the same hints. Typed text then arrives as ordinary `Char`/`Key`
+    /// events, and a composition as [`Self::ime_events`]. A desktop no-ops.
+    pub fn set_text_input(&self, input: Option<crate::event::TextInput>) {
+        self.canvas.set_text_input(input);
+    }
+
+    /// Feed text a platform's own input produced into the window, as typing:
+    /// how a host's text view (an Android `InputConnection`) reaches the
+    /// window's fields.
+    pub fn push_typed(&self, typed: crate::event::Typed) {
+        super::wgpu_canvas::push_typed(typed);
+    }
+
+    /// The system's status bar over the window: icons for a dark page
+    /// (`Some(true)`), a light one (`Some(false)`) or the system's appearance
+    /// (`None`), and whether it is hidden. iOS only.
+    pub fn set_status_bar(&self, dark_page: Option<bool>, hidden: bool) {
+        self.canvas.set_status_bar(dark_page, hidden);
     }
 
     /// Whether the window is currently fullscreen.
@@ -362,6 +445,35 @@ impl Window {
     /// the canvas.
     pub fn dropped_files(&self) -> Vec<std::path::PathBuf> {
         self.canvas.take_dropped_files()
+    }
+
+    /// This frame's composed text, preedits and commits in order; empty until
+    /// [`Self::set_ime_allowed`]. egui's fields hear the same events on their own.
+    pub fn ime_events(&self) -> Vec<crate::event::ImeEvent> {
+        self.ime_events.borrow().clone()
+    }
+
+    /// Let the platform compose text through its input method. On Android and
+    /// iOS this never raises the on-screen keyboard; [`Self::set_text_input`] does.
+    pub fn set_ime_allowed(&self, allowed: bool) {
+        self.canvas.set_ime_allowed(allowed);
+    }
+
+    /// `[left, top, right, bottom]` insets in pixels; zero everywhere but iOS.
+    pub fn safe_area(&self) -> [f32; 4] {
+        self.canvas.safe_area()
+    }
+
+    /// How many pixels of the window the on-screen keyboard covers, from the
+    /// bottom; zero with it down, and zero everywhere but Android and iOS.
+    pub fn keyboard_height(&self) -> f32 {
+        self.canvas.keyboard_height()
+    }
+
+    /// How much larger than standard the reader asked their text to be: iOS
+    /// Dynamic Type today, and 1.0 where the platform has not been asked.
+    pub fn text_scale(&self) -> f32 {
+        self.canvas.text_scale()
     }
 
     /// Sets the cursor position in window coordinates.
@@ -411,6 +523,28 @@ impl Window {
         self.canvas.show()
     }
 
+    /// Make the surface hand out no frame, as a display that is asleep does,
+    /// so a test can run the frames a window cannot present. A hidden window
+    /// draws none either while it is set.
+    pub fn set_surface_refused(&mut self, refused: bool) {
+        self.surface_refused = refused;
+    }
+
+    /// Copy a drawn frame for [`snap`](Self::snap) and its kin only on the
+    /// frames [`keep_next_frame`](Self::keep_next_frame) asks for, and while
+    /// recording, instead of every frame. The copy is a full-screen pass on
+    /// the GPU, which a slow phone feels; a game that reads a frame back
+    /// once in a while turns this on and asks before that frame.
+    pub fn set_readback_on_ask(&mut self, on: bool) {
+        self.readback_on_ask = on;
+    }
+
+    /// Keep the next frame drawn for `snap`, under
+    /// [`set_readback_on_ask`](Self::set_readback_on_ask).
+    pub fn keep_next_frame(&mut self) {
+        self.readback_asked = true;
+    }
+
     /// Sets the background color for the window.
     ///
     /// # Arguments
@@ -457,6 +591,12 @@ impl Window {
     /// The scale factor (e.g., 1.0 for standard displays, 2.0 for Retina displays)
     pub fn scale_factor(&self) -> f64 {
         self.canvas.scale_factor()
+    }
+
+    /// The refresh rate of the display the window is on, in hertz, where the
+    /// system says: the monitor's own figure, not how often frames are drawn.
+    pub fn refresh_rate(&self) -> Option<f32> {
+        self.canvas.refresh_rate()
     }
 
     /// Sets the ambient light intensity for the scene.
@@ -574,6 +714,32 @@ impl Window {
         self.skybox.set_orientation(rotation_radians, intensity);
     }
 
+    /// Lights the rasterized scene with `image` (an equirectangular map) instead of
+    /// the drawn skybox, which stays the background; it turns with the skybox's
+    /// rotation and lights even with no skybox drawn. `None`, the default, lights
+    /// with the drawn skybox. The path tracer keeps the skybox for both.
+    pub fn set_sky_lighting_image(&mut self, image: Option<&image::DynamicImage>) {
+        self.skybox.set_lighting_image(image);
+    }
+
+    /// Whether a lighting image apart from the drawn skybox is set.
+    pub fn has_sky_lighting_image(&self) -> bool {
+        self.skybox.has_lighting_image()
+    }
+
+    /// Sets the image-based-lighting multiplier apart from the drawn skybox's
+    /// (clamped to `>= 0`). `None`, the default, follows the intensity given to
+    /// [`set_skybox_orientation`](Self::set_skybox_orientation).
+    pub fn set_sky_lighting_intensity(&mut self, intensity: Option<f32>) {
+        self.skybox.set_lighting_intensity(intensity);
+    }
+
+    /// Returns the image-based-lighting multiplier in use: the one set apart, else
+    /// the skybox's.
+    pub fn sky_lighting_intensity(&self) -> f32 {
+        self.skybox.lighting_intensity()
+    }
+
     /// Removes the skybox, so subsequent frames render the plain background color.
     pub fn clear_skybox(&mut self) {
         self.skybox.clear();
@@ -620,9 +786,27 @@ impl Window {
         &mut self,
         probe: crate::renderer::ReflectionProbe,
     ) -> Option<usize> {
+        let size = self.reflection_probe_size;
         self.reflection_probes
-            .get_or_insert_with(crate::renderer::ReflectionProbes::new)
+            .get_or_insert_with(|| crate::renderer::ReflectionProbes::with_size(size))
             .add(probe)
+    }
+
+    /// Sets the reflection-probe resolution, shared by every probe: a runtime
+    /// capture renders cube faces `size` pixels square, and each probe map is `size`
+    /// wide and half as tall. Clamped to `2..=4096`. A change reallocates the probe
+    /// maps black: set the baked images again and re-capture the live probes. The
+    /// default is 256.
+    pub fn set_reflection_probe_size(&mut self, size: u32) {
+        self.reflection_probe_size = size.clamp(2, 4096);
+        if let Some(probes) = self.reflection_probes.as_mut() {
+            probes.set_size(self.reflection_probe_size);
+        }
+    }
+
+    /// Returns the reflection-probe resolution. The default is 256.
+    pub fn reflection_probe_size(&self) -> u32 {
+        self.reflection_probe_size
     }
 
     /// Fills reflection probe `idx` from a baked equirectangular HDR image.
@@ -641,16 +825,6 @@ impl Window {
         self.reflection_probes
             .as_mut()
             .and_then(|p| p.probe_mut(idx))
-    }
-
-    /// Sets the render-layer mask used when capturing reflection probes (default:
-    /// all layers). A reflection probe captures from a single point, so nearby
-    /// dynamic objects come out distorted/magnified; put such objects on a layer
-    /// excluded here (and let SSR reflect them instead) so the probe captures only
-    /// the static surroundings. An object is captured when its own render-layer
-    /// mask shares a bit with `mask`.
-    pub fn set_reflection_capture_layers(&mut self, mask: u32) {
-        self.reflection_capture_layers = mask;
     }
 
     /// Queues a runtime scene capture of reflection probe `idx`: next frame the
@@ -761,7 +935,7 @@ impl Window {
     /// Sets the per-layer resolution of the shadow atlas (square), reallocating it.
     ///
     /// Higher values yield crisper shadows at the cost of memory and fill rate.
-    /// The default is 1024.
+    /// The default is 2048.
     pub fn set_shadow_resolution(&mut self, resolution: u32) {
         self.shadow_mapper.set_resolution(resolution);
     }
@@ -811,6 +985,17 @@ impl Window {
         self.shadow_mapper.shadow_distance()
     }
 
+    /// Sets how many cascades a directional light splits its shadow range into,
+    /// clamped to `1..=4`. Each cascade takes one atlas view. The default is 4.
+    pub fn set_shadow_cascades(&mut self, cascades: u32) {
+        self.shadow_mapper.set_num_cascades(cascades);
+    }
+
+    /// Returns the number of directional shadow cascades. The default is 4.
+    pub fn shadow_cascades(&self) -> u32 {
+        self.shadow_mapper.num_cascades()
+    }
+
     /// Sets the far view distance of the highest-resolution directional cascade
     /// (it covers `[near, bound]`; the default is 12). Lower it for crisper
     /// shadows on a small scene close to the camera, raise it so crisp shadows
@@ -822,6 +1007,62 @@ impl Window {
     /// Returns the far view distance of the highest-resolution directional cascade.
     pub fn first_cascade_far_bound(&self) -> f32 {
         self.shadow_mapper.first_cascade_far_bound()
+    }
+
+    /// Sets the depth bias the lighting shader applies when comparing against the
+    /// shadow map (at least 0). Raise it to cure acne, lower it to keep contact
+    /// shadows attached. The default is 0.0012.
+    pub fn set_shadow_depth_bias(&mut self, bias: f32) {
+        self.shadow_mapper.set_depth_bias(bias);
+    }
+
+    /// Returns the shadow comparison depth bias. The default is 0.0012.
+    pub fn shadow_depth_bias(&self) -> f32 {
+        self.shadow_mapper.depth_bias()
+    }
+
+    /// Sets the rasterizer depth bias of the shadow depth pass: `constant` in
+    /// depth-buffer units plus `slope_scale` times the polygon's depth slope. A
+    /// change rebuilds the shadow depth pipelines. The default is `(1, 1.75)`.
+    pub fn set_shadow_raster_bias(&mut self, constant: i32, slope_scale: f32) {
+        self.shadow_mapper.set_raster_bias(constant, slope_scale);
+    }
+
+    /// Returns the shadow rasterizer depth bias `(constant, slope_scale)`. The
+    /// default is `(1, 1.75)`.
+    pub fn shadow_raster_bias(&self) -> (i32, f32) {
+        self.shadow_mapper.raster_bias()
+    }
+
+    /// Sets the clustered-lighting grid: clusters along screen X, screen Y and
+    /// view depth, each clamped to `1..=128`. Finer grids cull the many-light tier
+    /// tighter at the cost of memory and culling work. The default is `[16, 9, 24]`.
+    /// Clustered lighting runs where compute shaders do (not WebGL2).
+    pub fn set_cluster_grid(&mut self, grid: [u32; 3]) {
+        self.cluster_grid = grid.map(|n| n.clamp(1, crate::builtin::clustered::MAX_GRID_AXIS));
+    }
+
+    /// Returns the clustered-lighting grid. The default is `[16, 9, 24]`.
+    pub fn cluster_grid(&self) -> [u32; 3] {
+        self.cluster_grid
+    }
+
+    /// Sets how many lights one cluster records (at least 1); lights past it in a
+    /// dense cluster are dropped. The light-index list holds `clusters × this`
+    /// entries, so the renderer lowers it to fit the device's largest storage
+    /// binding. The default is 256.
+    pub fn set_max_lights_per_cluster(&mut self, lights: u32) {
+        self.max_lights_per_cluster = lights.max(1);
+    }
+
+    /// Returns how many lights one cluster records. The default is 256.
+    pub fn max_lights_per_cluster(&self) -> u32 {
+        self.max_lights_per_cluster
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shadow_mapper(&self) -> &ShadowMapper {
+        &self.shadow_mapper
     }
 
     /// The current HDR finishing settings (exposure, tonemap operator, bloom).
@@ -882,6 +1123,15 @@ impl Window {
     /// Enables or disables bloom.
     pub fn set_bloom_enabled(&mut self, enabled: bool) {
         self.hdr.settings_mut().bloom_enabled = enabled;
+    }
+
+    /// Compile the finishing passes the current settings will draw with.
+    ///
+    /// Bloom and auto-exposure are built on demand, so call this after writing
+    /// the settings: a frame that waits for a shader compiler is a frame
+    /// somebody sees, and this puts that wait where the settings changed.
+    pub fn prepare_post(&self) {
+        self.hdr.prepare();
     }
 
     /// Sets the bloom brightness threshold and additive intensity.
@@ -950,6 +1200,16 @@ impl Window {
     /// A new `Window` instance
     pub async fn new_hidden_with_size(title: &str, width: u32, height: u32) -> Window {
         Window::do_new(title, true, width, height, None).await
+    }
+
+    /// As [`Self::new_hidden_with_size`], with `setup` in place of the defaults.
+    pub async fn new_hidden_with_setup(
+        title: &str,
+        width: u32,
+        height: u32,
+        setup: CanvasSetup,
+    ) -> Window {
+        Window::do_new(title, true, width, height, Some(setup)).await
     }
 
     /// Creates a new visible window with default settings.
@@ -1065,6 +1325,9 @@ impl Window {
         let mut usr_window = Window {
             should_close: false,
             first_frame: true,
+            surface_refused: false,
+            readback_on_ask: false,
+            readback_asked: false,
             close_key: None,
             close_modifiers: None,
             last_timings: None,
@@ -1075,6 +1338,10 @@ impl Window {
             canvas,
             events: Rc::new(event_receive),
             unhandled_events: Rc::new(RefCell::new(Vec::new())),
+            events_queued: false,
+            pumped_by_app: false,
+            ime_events: Rc::new(RefCell::new(Vec::new())),
+            screen_2d: None,
             ambient_intensity: 0.2,
             ambient_color: crate::color::WHITE,
             fog: crate::light::Fog::default(),
@@ -1083,6 +1350,7 @@ impl Window {
             point_renderer_2d: PointRenderer2d::new(),
             point_renderer: PointRenderer3d::new(),
             polyline_renderer: PolylineRenderer3d::new(),
+            #[cfg(feature = "text")]
             text_renderer: TextRenderer::new(),
             #[cfg(feature = "egui")]
             egui_context: EguiContext::new(),
@@ -1091,10 +1359,12 @@ impl Window {
             ssao: None,
             ssao_enabled: false,
             clustered: None,
+            cluster_grid: crate::builtin::clustered::DEFAULT_GRID,
+            max_lights_per_cluster: crate::builtin::clustered::DEFAULT_MAX_LIGHTS_PER_CLUSTER,
             reflection_probes: None,
             probe_capture: None,
             pending_probe_captures: Vec::new(),
-            reflection_capture_layers: u32::MAX,
+            reflection_probe_size: crate::renderer::DEFAULT_PROBE_SIZE,
             ssr: None,
             ssr_enabled: false,
             dof: None,
@@ -1102,9 +1372,12 @@ impl Window {
             transmission: None,
             transmission_enabled: true,
             reflector_oit: None,
+            reflector_transmission: None,
             post_process_render_target: framebuffer_manager.new_render_target(width, height, true),
             post_process_render_target_b: framebuffer_manager
                 .new_render_target(width, height, false),
+            film_render_targets: None,
+            scene_depth: None,
             offscreen_output_target: None,
             aov_renderer: None,
             hidden: hide,
@@ -1153,6 +1426,9 @@ impl Window {
         Window {
             should_close: false,
             first_frame: true,
+            surface_refused: false,
+            readback_on_ask: false,
+            readback_asked: false,
             close_key: None,
             close_modifiers: None,
             last_timings: None,
@@ -1163,6 +1439,10 @@ impl Window {
             canvas,
             events: Rc::new(event_receive),
             unhandled_events: Rc::new(RefCell::new(Vec::new())),
+            events_queued: false,
+            pumped_by_app: false,
+            ime_events: Rc::new(RefCell::new(Vec::new())),
+            screen_2d: None,
             ambient_intensity: 0.2,
             ambient_color: crate::color::WHITE,
             fog: crate::light::Fog::default(),
@@ -1171,6 +1451,7 @@ impl Window {
             point_renderer_2d: PointRenderer2d::new(),
             point_renderer: PointRenderer3d::new(),
             polyline_renderer: PolylineRenderer3d::new(),
+            #[cfg(feature = "text")]
             text_renderer: TextRenderer::new(),
             #[cfg(feature = "egui")]
             egui_context: EguiContext::new(),
@@ -1179,10 +1460,12 @@ impl Window {
             ssao: None,
             ssao_enabled: false,
             clustered: None,
+            cluster_grid: crate::builtin::clustered::DEFAULT_GRID,
+            max_lights_per_cluster: crate::builtin::clustered::DEFAULT_MAX_LIGHTS_PER_CLUSTER,
             reflection_probes: None,
             probe_capture: None,
             pending_probe_captures: Vec::new(),
-            reflection_capture_layers: u32::MAX,
+            reflection_probe_size: crate::renderer::DEFAULT_PROBE_SIZE,
             ssr: None,
             ssr_enabled: false,
             dof: None,
@@ -1190,9 +1473,12 @@ impl Window {
             transmission: None,
             transmission_enabled: true,
             reflector_oit: None,
+            reflector_transmission: None,
             post_process_render_target: framebuffer_manager.new_render_target(width, height, true),
             post_process_render_target_b: framebuffer_manager
                 .new_render_target(width, height, false),
+            film_render_targets: None,
+            scene_depth: None,
             offscreen_output_target: None,
             aov_renderer: None,
             // A headless window has no surface; always render off-screen.
@@ -1224,6 +1510,7 @@ impl Drop for Window {
             // Clear 2D resource managers
             MeshManager2d::reset_global_manager();
             MaterialManager2d::reset_global_manager();
+            crate::builtin::deform::reset();
 
             // Finally, clear the wgpu context itself
             Context::reset();
