@@ -50,7 +50,7 @@ async fn main() {
         if wants != keyboard_shown {
             keyboard_shown = wants;
             log::info!("keyboard visible: {wants}");
-            window.set_keyboard_visible(wants);
+            window.set_text_input(wants.then(kiss3d::event::TextInput::default));
         }
     }
 }
